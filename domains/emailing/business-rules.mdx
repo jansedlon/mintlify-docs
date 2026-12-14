@@ -1,0 +1,86 @@
+---
+title: "Emailing V1 — Business pravidla & Edge cases"
+description: "Stavové automaty, pravidla souhlasů a DOI, duální Circuit Breaker, Platform Billing, matice oprávnění a pastičky."
+---
+
+**Vlastník:** Emailing / Core Engineering · **Stav:** Active · **Zdroj pravdy v repu:** `packages/flixy-domain/src/store-emailing/`, `docs/ai/emailing-v1-architecture.md`, `docs/ai/emailing-v1-billing.md`
+
+## 1. Souhlasy, suprese a ochrana před „vypráním“ odhlášení
+
+**Priorita supresí:** `COMPLAINT > HARD_BOUNCE > IMPORTED_SUPPRESSION`
+
+### Stavový model kontaktu
+
+| Stav kontaktu | Kdy nastává | Smí dostat kampaň? | Jak se z něj lze dostat |
+| --- | --- | --- | --- |
+| `SUBSCRIBED` | Aktivní odběr (`CONSENT` nebo `LEGITIMATE_INTEREST`) | **Ano** | Odhlášení (`UNSUBSCRIBED`), hard bounce / stížnost / import suprese (`SUPPRESSED`) |
+| `PENDING` | Čeká na potvrzení Double Opt-In (expirace 7 dní) | **Ne** | Potvrzení platného DOI tokenu → `SUBSCRIBED`; odhlášení → `UNSUBSCRIBED` |
+| `NOT_SUBSCRIBED` | Známý zákazník/lead bez marketingového souhlasu | **Ne** | Přímý `manualResubscribe` (jen s prohlášením), checkout opt-in, lead form, CSV import |
+| `UNSUBSCRIBED` | Odběratel se odhlásil (živý nebo GDPR tombstone) | **Ne** | **Nikdy přímým zásahem tvůrce!** Pouze potvrzeným DOI (vlastní přihlášení nebo limitovaná DOI výzva tvůrce) nebo 15min self-undo |
+| `SUPPRESSED` | Hard bounce, spam complaint nebo importovaná suprese | **Ne** | Odemknout lze **jen** `IMPORTED_SUPPRESSION` (do `UNSUBSCRIBED` po námitce, jinak `NOT_SUBSCRIBED`). `HARD_BOUNCE` a `COMPLAINT` zůstávají trvalé |
+
+### Tvrdé právní a anti-abuse invarianty
+
+- **Žádné obcházení odhlášení:**
+  - Veřejný `LEAD_FORM` na `UNSUBSCRIBED` adresu **vždy vynutí DOI** (i když má obchod DOI vypnuté).
+  - I placený `CHECKOUT_OPT_IN_CHECKED` po odhlášení vyžaduje DOI.
+  - Výzva tvůrce k opětovnému přihlášení (`requestResubscribeDoi`) vyžaduje `attestation: true` + poznámku a má strop **1× za klouzavých 90 dní a max. 2× za životnost kontaktu**. V rámci jedné generace platí 24h odstup, max. 3 odeslání a 7denní expirace.
+- **Bez ověřené domény a právní patičky nelze posílat:** chybějící ověřená doména DOI neposílá ani neodkládá (nový lead vyžadující DOI zůstane `NOT_SUBSCRIBED`); chybějící poštovní adresa v patičce blokuje (`EmailingLegalFooterIncomplete`) i testovací email a test DOI.
+- **Stale checkout replay ochrana:** `executeFulfilmentCapture` porovnává `signalOccurredAt` vůči `contact.statusChangedAt` — starší událost vrátí `STALE_SIGNAL_IGNORED` a nikdy nepřepíše novější odhlášení.
+- **Zákaz hard-delete kontaktu** (bez objednávky) u stavů `UNSUBSCRIBED`, `SUPPRESSED` i `PENDING` po odhlášení.
+- **Veřejná data (`EmailingPublic`):** inspekční stránka odhlášení nesmí nikdy prozradit `storeId`, `suppressionReason`, `origin` ani `creatorNote`. Self-undo token platí **15 minut** a jen dokud stav trvá jako `UNSUBSCRIBED`.
+
+## 2. Reputace, Warm-up a Duální Circuit Breaker
+
+### Warm-up stupně (hodinový limit per `Store`)
+
+| Stupeň | Limit | Podmínka postupu |
+| --- | --- | --- |
+| **Tier 1** | `500 emailů / hod` | Výchozí po ověření domény |
+| **Tier 2** | `2 000 emailů / hod` | Ověřená doména `>= 7 dní` a `>= 500` doručených bez incidentu |
+| **Tier 3** | `10 000 emailů / hod` | Ověřená doména `>= 14 dní` a `>= 5 000` doručených bez incidentu |
+
+*Admin `warmupHourlyCapOverride` má vždy přednost (do vypršení `warmupOverrideExpiresAt` nebo odebrání).*
+
+### Duální Circuit Breaker
+
+| Rozsah | Minimální vzorek | Varování (Warn) | Automatická pauza (Pause) |
+| --- | --- | --- | --- |
+| **Store (30denní okno)** | `>= 100` odeslání | Hard bounce `>= 2 %` nebo Complaint `>= 0,1 %` a `>= 2` | Hard bounce `>= 5 %` nebo Complaint `>= 0,2 %` a `>= 3` |
+| **Kampaň (rychlá brzda)** | `>= 200` odeslání | — | Hard bounce `>= 5 %` nebo Complaint `>= 0,2 %` a `>= 3` |
+
+- **Ochrana proti okamžitému re-tripu po odemčení:** Admin unlock uloží `reputationBaselineDay` + snapshot dnešních offsetů; offsety se odečítají jen dokud je baseline den uvnitř 30denního okna (`>= today - 29`). Odemčení obchodu **nikdy samo neobnoví** pozastavené kampaně — obnovuje je výhradně tvůrce.
+- **Transakční upozornění tvůrci:** Při přechodu do `PAUSED` nebo rozbití DNS (`DNS_BROKEN`) se ve stejné DB transakci zapíše audit i záměr odeslat upozornění přes transakční `flixy-mailer`.
+
+## 3. Platform Billing (ADR-068)
+
+| Feature klíč | Typ měření | Chování nad limitem |
+| --- | --- | --- |
+| `emailing-enabled` | Boolean entitlement | Nutné pro aktivaci i odesílání |
+| `email-subscribers-count` | `METERED_CAP` (`MAX_GAUGE` napříč organizací) | Sběr nových kontaktů pokračuje, ale **odesílání kampaní je blokováno** do navýšení limitu. Odběratelé se nikdy neúčtují jako overage. |
+| `emails-sent-count` | `METERED_OVERAGE` (`SUM` za UTC měsíc) | Účtování nad limit jen v režimu `METERED_OVERAGE` podle sazby z verze plánu připnuté k měsíci. |
+
+- **Rezervace kvóty (`EmailingOrganizationLedger`):** při startu kampaně se zarezervuje `inFlightReserved`. Při pauze nebo zastavení se nevyužitá rezervace uvolní; při obnovení v novém UTC měsíci se zbývající batche zarezervují znovu v aktuálním měsíci.
+- **Měny bez přepočtu:** tržby z atribuce se vždy zobrazují **odděleně podle měny** (žádný fixní přepočet EUR × 25).
+
+## 4. Editor, šablony a personalizace
+
+- **Struktura dokumentu:** `doc → section+ → column+ → leafBlock+` (bez vnořených sloupců; layouty `FULL`, `HALVES`, `ONE_TWO`, `TWO_ONE`, `THIRDS` + `stackOnMobile`).
+- **Listové bloky:** `paragraph`, `heading`, `bulletList`, `orderedList`, `callout`, `offerCard`, `discountCodeCard`, `image`, `ctaButton`, `signature`, `divider`.
+- **Personalizace a český 5. pád:** `firstNameVocative` v `packages/flixy-domain/src/store-emailing/vocative.ts` (skloňuje pouze při `language = 'cs'`, s ochranou pro přezdívky/firmy a 1 191 ověřenými případy v testovacím korpusu).
+- **Optimistic locking:** náhled, test i odeslání vyžadují `expectedRevision`; při `409 Conflict` `saveDraftAsCopy` zachová tvůrcovu lokální práci.
+- **Terminální a pauzované stavy kampaně:** `PAUSED_INVALID_ENTITY` lze obnovit až po obnově původní entity (`Offer`/`DiscountCode`). Zrušení rozeslané pauzy ukončí kampaň jako `STOPPED_BY_CREATOR` (nerozeslanou jako `CANCELLED`). Staff zastavení je terminální `STOPPED_BY_ADMIN`.
+
+## 5. Matice oprávnění (Access Control)
+
+| Role | Oprávnění v Emailingu |
+| --- | --- |
+| **OWNER** (organizace) | Všechny akce vč. billingu a doplňků |
+| **ADMIN** (organizace) | Všechny emailing akce **kromě** billingu a doplňků |
+| **ACCOUNTANT / MEMBER** | Žádný přístup |
+| **Flixy ADMIN** (staff) | Plný přístup v `/admin/emailing` + manual pause, unlock (důvod `>= 20` znaků), force stop (důvod `>= 5` znaků), auditovaný single-contact reveal (`subjectContactId`) |
+| **Flixy SUBADMIN** (staff) | Pouze výslovně povolené read-only pohledy (bez mutací a bez odkrývání PII) |
+
+<Warning>
+  **Bezpečnostní pravidlo pro workery:** Každá zařazená akce tvůrce (např. CSV import, bulk akce) si uloží ověřený rozsah (`actorUserId`, `organizationId`, `storeId`) do DB a worker před provedením znovu ověří oprávnění přes `recheckQueuedEmailingAccess`.
+</Warning>

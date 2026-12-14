@@ -1,0 +1,122 @@
+---
+title: "Emailing V1 — Přehled & Datový model"
+description: "Architektura nativního marketingového emailingu (ADR-070): hranice, 3 vrstvy, 6 fasád, 36 tabulek a kde začít číst kód."
+---
+
+**Vlastník:** Emailing / Core Engineering · **Stav:** Active (V1, ADR-070) · **Kód:** `packages/flixy-core/src/store-emailing/`, `packages/flixy-domain/src/store-emailing/`, `apps/web/app/features/store-emailing/`
+
+<Info>
+  **TL;DR:** Flixy Emailing V1 umožňuje tvůrcům spravovat souhlasy, seznamy, štítky a dynamické segmenty nad stávající `StoreCustomer` audiencí, psát kampaně v blokovém TipTap editoru s nativními `Offer` / `DiscountCode` kartami a rozesílat je z vlastní ověřené domény přes **2. dedikovaný AWS SES účet** s přímou 7denní atribucí tržeb.
+</Info>
+
+## Hranice systému (In Scope / Out of Scope)
+
+<CardGroup cols={2}>
+  <Card title="Co Emailing V1 vlastní" icon="check">
+    - Audience & souhlasy (`SUBSCRIBED` / `PENDING` DOI / `UNSUBSCRIBED` / `SUPPRESSED`) + GDPR Art. 17 výmaz.
+    - Seznamy, štítky, dynamické segmenty a privátní CSV importy/suprese.
+    - Odesílací domény (DNS + AWS SESv2 Tenants), warm-up stupně a duální Circuit Breaker.
+    - TipTap blokový editor, šablony, český 5. pád (`firstNameVocative`), rozesílka v batchích, kliky a 7d atribuce tržeb.
+    - Platform Billing limity (`emailing-enabled`, `email-subscribers-count`, `emails-sent-count`).
+  </Card>
+  <Card title="Co je striktně oddělené / mimo V1" icon="ban">
+    - **Transakční emaily (`packages/flixy-mailer`)** — jiný AWS účet, jiné fronty, jiný suppression seznam.
+    - **Externí ESP integrace** (`Ecomail`, `SmartEmailing`, `MailerLite`) — běží dál paralelně jako opt-in.
+    - **Neaktivní obchody** — **0 řádků** v `Emailing*` tabulkách a **0 nových indexů** na `Order` a `Payment`.
+    - **Změna emailu na kontaktu** (`changeContactEmail`) a více-krokové automatizace (mimo V1).
+  </Card>
+</CardGroup>
+
+## 3-vrstvá architektura a acyklický DAG
+
+Oblast `store-emailing` je postavená striktně podle [ADR-065](/architecture/effect-layering) bez cyklických importů:
+
+```mermaid
+flowchart TB
+  subgraph Apps["Aplikace (tenké vstupy)"]
+    Web["apps/web (routy, UI, SNS webhook, /r/e/:token)"]
+    Workers["apps/workers-processor (9 modulů, 11 BullMQ front)"]
+  end
+
+  subgraph Facades["packages/flixy-core/src/store-emailing/facades (6 fasád, R = never)"]
+    FA["EmailingCreatorAudience"]
+    FC["EmailingCreatorCampaigns"]
+    FP["EmailingPublic"]
+    FX["EmailingCheckout"]
+    FAD["EmailingAdmin"]
+    FW["EmailingWorkers"]
+  end
+
+  subgraph Core["Doménové složky (striktní DAG + single-writer)"]
+    Admin["admin/"] --> Dispatch["dispatch/"]
+    Dispatch --> Campaigns["campaigns/"]
+    Campaigns --> Senders["senders/"]
+    Campaigns --> Segments["segments/"]
+    Senders --> Audience["audience/"]
+    Audience --> Contracts["contracts/ + ports/ (LEAF)"]
+    Segments --> Contracts
+  end
+
+  Domain["packages/flixy-domain/src/store-emailing (0 IO, browser-safe /metadata & /document)"]
+
+  Web --> Facades
+  Workers --> Facades
+  Facades --> Core
+  Core --> Domain
+  Web --> Domain
+```
+
+### 6 fasád podle trust boundary
+
+| Fasáda | Kdo ji volá | Co pokrývá |
+| --- | --- | --- |
+| `EmailingCreatorAudience` | Tvůrce (auth + `requireEmailingStoreAccess`) | Aktivace, nastavení, kontakty, souhlasy, seznamy, štítky, segmenty, CSV import, domény a identity |
+| `EmailingCreatorCampaigns` | Tvůrce (auth + `requireEmailingStoreAccess`) | Šablony, koncepty, náhled, testovací email, odeslání/plánování, pauza/obnovení/zastavení, reporty |
+| `EmailingPublic` | Veřejnost (podepsaný HMAC token, bez session) | `/r/e/:token` klik redirect, `/email-marketing/unsubscribe/:token` (vč. RFC 8058 POST), `/email-marketing/confirm/:token` (DOI) |
+| `EmailingCheckout` | Checkout / Fulfilment (`settle.server.ts`) | Consent capture z nákupu/lead magnetu, průběžný refresh `EmailingContactPurchaseFact` |
+| `EmailingAdmin` | Flixy Staff (`ADMIN` / read-only `SUBADMIN`) | Pool health, Needs Action, store drawer, auditovaný single-contact reveal, manual pause/unlock, force stop |
+| `EmailingWorkers` | `apps/workers-processor` (BullMQ) | Materializace, batch dispatch, lease sweep, SNS ingest, click flush, DNS sweep, retence, CSV, DOI, bulk akce |
+
+## Datový model (36 tabulek + view + sdílená atribuce)
+
+Všechny emailingové tabulky jsou přidané aditivně v migracích `0055_emailing_enums.sql` a `0056_emailing_v1_schema.sql`. Každá tabulka má **právě jednoho zapisovatele** ověřeného v `architecture.unit.test.ts`.
+
+```mermaid
+erDiagram
+  Store ||--o| EmailingStoreSettings : "1:1 aktivace & reputace"
+  Store ||--o{ EmailingSenderDomain : "ověřování DNS / SES Tenant"
+  EmailingSenderDomain ||--o{ EmailingSenderIdentity : "From adresy"
+  Store ||--o{ EmailingContact : "audience"
+  StoreCustomer |o--o| EmailingContact : "volitelná 1:1 vazba"
+  EmailingContact ||--o{ EmailingConsentEvent : "auditní důkazy souhlasu"
+  EmailingContact ||--o{ EmailingContactPurchaseFact : "projekce pro segmenty"
+  Store ||--o{ EmailingErasedSuppression : "GDPR HMAC digest"
+
+  Store ||--o{ EmailingCampaign : "kampaně"
+  EmailingCampaign ||--o| EmailingCampaignSendSnapshot : "zmrazený obsah"
+  EmailingCampaign ||--o{ EmailingCampaignBatch : "dávky (<= 200)"
+  EmailingCampaign ||--o{ EmailingCampaignRecipient : "měsíční partice (24m)"
+  EmailingCampaign ||--o{ EmailingCampaignStat : "8 shardů čítačů"
+  EmailingCampaign ||--o{ EmailingCampaignClick : "prokliky"
+```
+
+### Klíčové fyzické optimalizace (PostgreSQL 15)
+
+- **Měsíční partice `EmailingCampaignRecipient`:** partice podle `sendMonth` (`YYYY-MM-01`) s `fillfactor = 50` a `autovacuum_vacuum_scale_factor = 0.05` (96–99 % HOT updatů bez bloatu). Retence po 24 měsících partice odpojuje přes `DETACH PARTITION CONCURRENTLY`.
+- **View `EmailingCampaignRecipientState`:** spojuje kampaň přes `(campaignId, recipientMonth = sendMonth)` pro zaručený 1/24 partition pruning a vyhodnocuje downstream důkaz odeslání (`deliveredAt` / `bouncedAt` / `clickedAt`…) nad `AMBIGUOUS`.
+- **8 shardů v `EmailingCampaignStat`:** eliminuje lock contention při paralelním zápisu SNS eventů a kliků; upserty řadí deterministicky podle `(campaignId, shard)` proti deadlockům.
+- **Žádné indexy na `Order` / `Payment`:** segmentace čte předpočítané projekce `EmailingContactPurchaseFact` a `EmailingContactCommerceRollup`. Na 50k kontaktech + 80k nákupních faktech běží live estimate v **~50 ms** (warm median, 0 temp disk spills).
+
+## Kde začít číst kód (Entry Points)
+
+| Co hledáš | Soubor v monorepu |
+| --- | --- |
+| Doménové kontrakty, stavy, chyby, 5. pád | `packages/flixy-domain/src/store-emailing/index.ts`, `vocative.ts` |
+| Konfigurace, env proměnné, kill-switch | `packages/flixy-core/src/store-emailing/config.ts`, `rollout.ts` |
+| Definice všech 11 BullMQ jobů | `packages/flixy-core/src/store-emailing/jobs.ts` |
+| Registrace všech workerů (fail-fast) | `apps/workers-processor/src/runtime.ts` |
+| Sdílený 7d last-click arbitr (AutoDM + Emailing) | `packages/flixy-core/src/commerce-attribution/commerce-attribution.ts` |
+| Marketingový React Email renderer | `packages/flixy-emails/src/marketing/` |
+| TipTap editor + kodek + oracle testy | `apps/web/app/features/store-emailing/editor/` |
+| **Nejrychlejší pochopení end-to-end (Golden Path test)** | `packages/flixy-core/src/store-emailing/cross-module.integration.test.ts` |
+| Architektonické gardy (single-writer, DAG) | `packages/flixy-core/src/store-emailing/architecture.unit.test.ts` |

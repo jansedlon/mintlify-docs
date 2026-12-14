@@ -1,0 +1,86 @@
+---
+title: "Emailing V1 — Incident Runbook"
+description: "Rychlé zásahy pro 3 hodiny ráno: nouzové zastavení rozesílky, SNS lag, zaseknutá kampaň, retence a rollback."
+---
+
+**Vlastník:** Ops / Core Engineering · **Stav:** Active · **Související:** [Provoz, Env & Deployment Guide](/domains/emailing/operations)
+
+<Warning>
+  **Pravidlo č. 1 při každém incidentu:** Nikdy nemaž `EMAILING_HMAC_SECRET` ani `EMAILING_SUPPRESSION_HMAC_KEY_V1`. Ztratil bys ověřování odhlašovacích odkazů a GDPR ochranu proti znovunahrání vymazaných adres.
+</Warning>
+
+## 1. Nouzové zastavení rozesílky (Kill-switch)
+
+Použij při reputačním incidentu, nechtěné rozesílce nebo problému s marketingovým SES účtem.
+
+<Steps>
+  <Step title="Vypni odesílání na Renderu">
+    Nastav `EMAILING_SENDING_ENABLED=false` na **obou** službách: `web` i `workers-processor`.
+  </Step>
+  <Step title="Restartuj obě služby">
+    `StoreEmailingConfig.layer` čte env proměnné při startu procesu. Probíhající volání SES doběhnou, další dávky se okamžitě zastaví a rezervace se uvolní.
+  </Step>
+  <Step title="Co zůstává funkční">
+    Odhlášení (vč. RFC 8058), příjem SNS feedbacku, duální Circuit Breaker, GDPR výmaz, retence i ruční zastavení kampaní běží dál.
+  </Step>
+  <Step title="Obnovení provozu">
+    Po vyřešení incidentu odeber `EMAILING_SENDING_ENABLED` (nebo nastav `true`) na `web` + `workers-processor` a restartuj obě služby.
+  </Step>
+</Steps>
+
+## 2. Diagnostika podle příznaku
+
+<AccordionGroup>
+  <Accordion title="Kampaň visí v PREPARING nebo SCHEDULED">
+    1. Zkontroluj, zda v `workers-processor` běží `EmailingCampaignScheduler` a `EmailingCampaignDispatchBatch` (Prometheus / Render logy).
+    2. Ověř v DB zaseknuté kampaně nebo expirované lease:
+    ```sql
+    SELECT id, "storeId", status, "scheduledAt", "updatedAt"
+    FROM "EmailingCampaign"
+    WHERE (status = 'PREPARING' AND "updatedAt" < now() - interval '10 minutes')
+       OR (status = 'SCHEDULED' AND "scheduledAt" < now() - interval '5 minutes');
+    ```
+    ```sql
+    SELECT "campaignId", "batchNo", "leaseOwner", "leaseExpiresAt", "admittedThrough", "resolvedThrough"
+    FROM "EmailingCampaignBatch"
+    WHERE state = 'PENDING' AND "leaseExpiresAt" < now() - interval '5 minutes';
+    ```
+    3. Pokud `EmailingCampaignLeaseSweep` neobnovil dávku, zkontroluj chyby v Sentry pod `queue: EmailingCampaignLeaseSweep` a dostupnost Redisu (`QUEUE_REDIS_URL`).
+  </Accordion>
+
+  <Accordion title="Roste EmailingSnsIngestBatch nebo zprávy padají do SQS DLQ">
+    1. Zkontroluj v Renderu a Sentry dostupnost endpointu `POST /api/webhooks/sns-marketing-email-event` (HTTP `503` = nedostupný Redis/BullMQ; HTTP `403` = nesedí `MARKETING_SES_SNS_TOPIC_ARN` nebo X.509 podpis).
+    2. Zkontroluj, zda běží worker `emailing-sns-ingest` a nevznikají DB locky na `EmailingCampaignStat`.
+    3. Po obnovení provozu lze zprávy z `flixy-prod-marketing-ses-events-dlq` přehrát zpět (ingest je plně idempotentní díky `EmailingProcessedEvent`).
+  </Accordion>
+
+  <Accordion title="Pre-deploy migrace 0056 spadla nebo preflight blokuje deploy">
+    - **Chyba `missing / invalid index`:** spusť znovu [predeploy 0056-indexes.sql](/domains/emailing/operations) po kontrole neplatných indexů (`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`). Neplatný index nejprve smaž přes `DROP INDEX CONCURRENTLY`.
+    - **Chyba `lock_timeout` (5s):** živá dlouhá transakce blokovala DDL zámek. Zkontroluj `pg_stat_activity` a deploy jednoduše opakuj.
+    - **Chyba `DATABASE_URL options`:** odstraň query parametr `?options=` z `DATABASE_URL`.
+    - **Nikdy** ručně neupravuj tabulku `drizzle.__drizzle_migrations`.
+  </Accordion>
+
+  <Accordion title="Chybí budoucí měsíční partice nebo spadl denní retention sweep">
+    1. BullMQ spouští `EmailingRetentionSweep` denně o půlnoci UTC (vytváří partice pro aktuální + 2 následující měsíce a uklízí celé UTC měsíce starší než 24 měsíců).
+    2. Po výpadku spusť job `EmailingRetentionSweep` znovu s prázdným payloadem `{}` a ověř v logu `Emailing retention complete`.
+    3. Pokud byl přerušen `DETACH PARTITION CONCURRENTLY`, opakování jobu samo dokončí `FINALIZE`. Nikdy nemaž tabulku partice ručně podle názvu.
+  </Accordion>
+
+  <Accordion title="Zůstávají neprokázaní AMBIGUOUS příjemci">
+    - Po vypršení lease se nejvýše 10 řádků rozpracovaného subchunku označí jako `AMBIGUOUS` s `BILLING_HOLD`.
+    - Downstream SNS event (`Delivery` / `Bounce` / `Reject`) stav automaticky dořeší.
+    - Na začátku dalšího UTC měsíce `expireEmailingBillingHolds` neprokázané výjimky uzavře a uvolní rezervace (neprokázaná odeslání se neúčtují).
+  </Accordion>
+</AccordionGroup>
+
+## 3. Bezpečný rollback aplikace
+
+- Migrace `0055` a `0056` i 7 pre-deploy indexů jsou **100 % aditivní a zpětně kompatibilní**.
+- Při rollbacku kódu na předchozí release na Renderu **ponech databázové schéma i indexy na místě**.
+- Před rollbackem v případě problému s rozesílkou nastav `EMAILING_SENDING_ENABLED=false` a ponech HMAC klíče beze změny.
+
+## 4. Rotace klíčů (bez výpadku veřejných odkazů)
+
+- **Tokeny (`EMAILING_HMAC_SECRET`):** Při přechodu na verzi 3 nejprve přidej klíč 1 do `EMAILING_HMAC_KEY_ARCHIVE`, klíč 2 do `EMAILING_HMAC_SECRET_PREVIOUS`, nasaď nový klíč 3 do `EMAILING_HMAC_SECRET` a až po restartu všech ověřujících instancí přepni `EMAILING_HMAC_KEY_VERSION=3`. Během výměny pozastav odesílání (`EMAILING_SENDING_ENABLED=false`).
+- **GDPR suprese (`EMAILING_SUPPRESSION_HMAC_KEY_V*`):** Nejprve zpřístupni nový klíč (`_V2` / `_V3`) všem instancím (`web` + `workers-processor`), teprve po restartu přepni `EMAILING_SUPPRESSION_HMAC_KEY_VERSION`. Staré verze vždy ponech.

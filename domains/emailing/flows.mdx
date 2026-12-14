@@ -1,0 +1,126 @@
+---
+title: "Emailing V1 — Klíčové toky (Flows)"
+description: "Sekvenční a datové toky: aktivace obchodu, rozesílka kampaně, SNS zpětná vazba, kliky a atribuce, GDPR výmaz."
+---
+
+**Vlastník:** Emailing / Core Engineering · **Stav:** Active · **Související:** [Přehled & Datový model](/domains/emailing/overview), [Business pravidla](/domains/emailing/business-rules)
+
+Každý diagram ukazuje hranici synchronního HTTP requestu, asynchronní BullMQ fronty a databázových transakcí.
+
+## 1. Aktivace Emailingu a backfill audience
+
+Neaktivní obchod má v `Emailing*` tabulkách **0 řádků**. Teprve po potvrzení entitlementu `emailing-enabled` přejde obchod do `ACTIVATING` a worker postupně natáhne existující zákazníky a nákupní fakta.
+
+```mermaid
+sequenceDiagram
+  actor Creator as Tvůrce
+  participant Web as apps/web
+  participant Core as EmailingCreatorAudience
+  participant PG as PostgreSQL
+  participant Queue as BullMQ (EmailingActivationBackfill)
+
+  Creator->>Web: Aktivovat Emailing (volba buyers / leads + prohlášení)
+  Web->>Core: activateEmailing(scope, input)
+  Core->>PG: assertEmailingActivation (ADR-068 emailing-enabled)
+  Core->>PG: TX: vytvoř EmailingStoreSettings (ACTIVATING)
+  Core->>Queue: enqueue EmailingActivationBackfillJob
+  Core-->>Web: status = ACTIVATING
+
+  Queue->>PG: chunked backfill StoreCustomer -> EmailingContact
+  Queue->>PG: naplň EmailingContactPurchaseFact & CommerceRollup
+  Queue->>PG: recordEmailingSubscriberPeak (org MAX_GAUGE)
+  Queue->>PG: přepni EmailingStoreSettings -> ACTIVE
+```
+
+<Note>
+  Nastavení odesílací domény a identit je povolené už během stavu `ACTIVATING`. Pokud backfill spadne, 1minutová recovery smyčka v `emailing-activation.ts` ho obnoví (nebo ho tvůrce může v UI opakovat).
+</Note>
+
+## 2. Odeslání kampaně (Scheduler → Batch Lease → SES)
+
+Odesílání je rozdělené na **materializaci příjemců**, **dávkový lease** (`<= 200` příjemců / batch) a **subchunky** (`<= 10` příjemců) chráněné proti dvojitému odeslání při pádu workeru.
+
+```mermaid
+sequenceDiagram
+  participant Web as apps/web (SEND_NOW / SCHEDULE)
+  participant Sched as EmailingCampaignScheduler
+  participant Disp as EmailingCampaignDispatchBatch
+  participant PG as PostgreSQL
+  participant Redis as Redis (Rate Limits)
+  participant SES as Marketing AWS SESv2
+
+  Web->>PG: checkCampaignAdmission + status = SCHEDULED
+  Web->>Sched: enqueue ihned (u SEND_NOW) / jinak 1min cron
+  Sched->>PG: TX: zmraz snapshot + materializuj příjemce + vytvoř batche
+  Sched->>PG: TX: reserveCampaignBatches (inFlightReserved) -> SENDING
+  Sched->>Disp: enqueue EmailingCampaignDispatchBatchJob
+
+  loop Dokud existuje PENDING batch
+    Disp->>PG: claim batch (SELECT ... FOR UPDATE SKIP LOCKED)
+    Disp->>Redis: tryAcquireSendBudget (globální SPS + warm-up/h)
+    Disp->>PG: TX: admitEmailingSubchunk (posuň admittedThrough)
+    Disp->>SES: sendMarketingEmail (maxAttempts=1, 15s timeout)
+    Disp->>PG: TX: settleEmailingSubchunk (ACCEPTED / REJECT / UNKNOWN -> AMBIGUOUS)
+  end
+
+  Disp->>PG: finalizeCampaign -> SENT
+```
+
+### Crash recovery bez dvojitého odeslání
+
+- Před voláním SES se posune `admittedThrough`, po odpovědi `resolvedThrough`.
+- Pokud worker spadne uprostřed volání SES, `EmailingCampaignLeaseSweep` po vypršení lease označí nejvýše 10 řádků v intervalu `(resolvedThrough, admittedThrough]` jako **`AMBIGUOUS`** (a rezervaci přesune na `BILLING_HOLD`). **Již přijatý subchunk se nikdy znovu neodesílá.**
+- Jakmile přijde SNS důkaz (`Delivery` / `Bounce` / `Reject`), `EmailingCampaignRecipientState` a `resolveEmailingBillingHold` stav atomicky dořeší.
+- Při lokálním vývoji s `MARKETING_SES_TRANSPORT=mailpit` zařadí dispatch po commitu subchunku syntetický `Delivery` event přímo do `EmailingSnsIngestBatchJob`, takže celá feedback pipeline funguje lokálně stejně jako s AWS SES.
+
+## 3. SNS zpětná vazba a Duální Circuit Breaker
+
+```mermaid
+flowchart LR
+  SES["Marketing AWS SESv2 (Per-store Tenant + Config Set)"] --> SNS["SNS Topic (flixy-prod-marketing-ses-events)"]
+  SNS -->|"HTTPS POST"| Webhook["apps/web (/api/webhooks/sns-marketing-email-event)"]
+  Webhook -->|"Ověř X.509 RSA + ARN + tagy, batch <= 500"| Queue["BullMQ (EmailingSnsIngestBatch)"]
+  Queue --> Ingest["ingestMarketingSnsBatch"]
+  Ingest --> Dedupe["TX 1: EmailingProcessedEvent (ON CONFLICT DO NOTHING) + sharded stats + suprese + BREAKER marker"]
+  Dedupe --> Breaker["TX 2: vyhodnoť Dual Circuit Breaker (Store 30d + Campaign)"]
+  Breaker -->|"Překročen práh"| Pause["Pozastav kampaně + uvolni rezervace + Mailer outbox alert tvůrci"]
+```
+
+- Webhook vrací `HTTP 200` **až po potvrzení zápisu do BullMQ fronty** (při výpadku Redisu vrátí `503` → SNS provede exponenciální retry a případně uloží zprávu do SQS DLQ).
+- Worker `emailing-sns-ingest` běží i při vypnutém kill-switchi `EMAILING_SENDING_ENABLED=false`.
+
+## 4. Kliky, přesměrování a 7denní atribuce tržeb
+
+```mermaid
+sequenceDiagram
+  actor Buyer as Příjemce
+  participant Web as apps/web (GET /r/e/:token)
+  participant Redis as Redis Click Buffer
+  participant Flush as EmailingClickFlush (5s)
+  participant Checkout as Checkout settle.server.ts
+  participant Attr as commerce-attribution
+
+  Buyer->>Web: Klik na odkaz v emailu
+  Web->>Web: ověř HMAC CLICK token + načti cíl ze snapshotu
+  Web->>Redis: push click event (eventId = clickId)
+  Web-->>Buyer: 302 redirect + 7d cookie flixy_ecmp_ref_<storeId> (nebo ?fcmp= pro embed)
+
+  Flush->>Redis: LMOVE dávka (<= 1 000 kliků)
+  Flush->>Flush: TX: deduplikuj podle eventId -> EmailingCampaignClick + LinkStat + clickedAt
+  Flush->>Redis: ackClicks(batchId)
+
+  Buyer->>Checkout: Dokončí objednávku do 7 dnů
+  Checkout->>Attr: 7d last-click arbitr (AutoDM vs. Emailing)
+  Attr->>Attr: TX: zapiš OrderAttribution + markRecipientBought (boughtAt + stat)
+```
+
+<Tip>
+  Při výpadku Redisu může chybět detailní statistika kliknutí, ale **přesměrování i 7denní atribuce objednávky zůstávají plně funkční** (cookie/`fcmp` se nastavuje přímo z ověřeného tokenu).
+</Tip>
+
+## 5. GDPR Art. 17 výmaz kontaktu (`eraseContactGdpr`)
+
+1. Pod DB zámkem spočítá HMAC digest adresy ze všech aktivních/uchovaných klíčů (`EMAILING_SUPPRESSION_HMAC_KEY_V1..V3`) a zapíše řádek do `EmailingErasedSuppression` (vč. dřívějších `SUBSCRIBED` kontaktů — zabrání náhodnému znovunahrání z CSV).
+2. Smaže vazby a PII (`name`, `email`, `storeCustomerId`, důkazy souhlasu, DOI, členství, nákupní projekce, detail kliknutí).
+3. Zachová anonymní tombstone řádek, agregované statistiky kampaní a obchodní objednávky (`OrderAttribution.contactId = NULL`).
+4. Plný výmaz účtu (`User`) mimo Emailing řeší samostatná žádost přes podporu.

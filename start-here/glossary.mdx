@@ -1,0 +1,33 @@
+---
+title: "Doménový slovník & Co se plete"
+description: "Klíčové entity Flixy a nejčastější záměny, které šetří hodiny bloudění v kódu."
+---
+
+**Vlastník:** Core Engineering · **Stav:** Active · **Zdroj pravdy v repu:** `docs/ai/product-context.md`, `docs/ai/domain-model.md`
+
+<Warning>
+  Některé názvy v codebase vypadají jako synonyma, ale znamenají úplně jiné domény. Před prvním PR si projdi hlavně tabulku **Co se nejčastěji plete**.
+</Warning>
+
+## Co se nejčastěji plete
+
+| Záměna | Správný význam ve Flixy |
+| --- | --- |
+| **`User` vs. `StoreCustomer` vs. `Customer`** | `User` je jediný účet člověka (`USER`, `MEMBER`, `ADMIN`, `SUBADMIN`, případně kombinace v `User.roles`). Kupující v konkrétním obchodě je **`StoreCustomer`** (unikátní per `(storeId, email)`). Model `Customer` je nepoužívané legacy — nepoužívat. |
+| **`Order` vs. `Subscription` vs. `Invoice`** | **Objednávka ≠ předplatné ≠ faktura.** `Order` je obchodní událost nákupu, `CustomerSubscription` je probíhající předplatné, `Invoice` je účetní/daňový doklad. |
+| **`CustomerSubscription` vs. `UserSubscriptionProductV2`** | Dva různé světy předplatného: `CustomerSubscription` = **kupující** platí **tvůrci**; `UserSubscriptionProductV2` = **tvůrce** platí **Flixy** (Platform Billing). |
+| **`orders/` vs. `ordering/`** | `apps/web/app/features/orders/` je obchodní životní cyklus objednávek. `ordering/` je úplně jiná doména — drag-and-drop řazení (sort indexy). |
+| **`userSessions` vs. `memberSessions`** | Existuje **jen jedno session úložiště (`userSessions`)** a V2 auth helpery (`requireUserV2`, `requireMemberV2`, `requireAdmin`, `requireAdminOrSubadmin`). Staré `memberSessions` a tabulka `Member` jsou deprecated. |
+| **Transakční emaily vs. Flixy Emailing** | Transakční emaily (objednávky, přístupy, alerty) jdou přes `packages/flixy-mailer` (Ecomail / transakční SES). Nativní marketingový Emailing (`store-emailing`) používá **2. dedikovaný AWS SES účet** (`MARKETING_AWS_*`) a nesdílí suprese ani reputaci. |
+
+## Hlavní pojmy
+
+| Pojem | Význam |
+| --- | --- |
+| **Organization** | Fakturační a týmový zastřešující celek tvůrce (ADR-068). Vlastní tarify/entitlementy v Platform Billing a může obsahovat jeden či více obchodů (`Store`). |
+| **Store** | Obchod tvůrce (multi-tenant přes `storeSlug` nebo vlastní doménu). |
+| **CatalogProduct / Offer** | Živý katalog: `CatalogProduct` je co tvůrce prodává, `Offer` je jak se to prodává (ceny, varianty, bumpy, `OfferCapability` vč. `FLIXY_EMAILING`). |
+| **StorePage / Funnel** | Prodejní nebo landing stránka v page builderu; `Funnel` je vícekroková prodejní cesta s accept/decline větvemi. |
+| **Lead magnet** | Bezplatná nabídka pro sběr emailové adresy (v katalogu dlaždice s inline formulářem). |
+| **Částečná refundace** | Podporována podle částky nebo řádků objednávky (nova order detail, nebere přístup ve V1; 1 dobropis na refund). Stav `PARTIALLY_REFUNDED` se stále počítá jako prodej. |
+| **EmailingContact** | Marketingový kontakt v rámci jednoho `Store` (`store-emailing`). Propojený 1:1 na `StoreCustomer`, ale může existovat i samostatně (např. z CSV importu nebo suprese). |

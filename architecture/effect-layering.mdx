@@ -1,0 +1,45 @@
+---
+title: "Effect architektura & Single-Writer (ADR-065)"
+description: "Jak ve Flixy strukturujeme nové serverové domény, vrstvy, fasády a automatické architektonické testy."
+---
+
+**Vlastník:** Core Engineering · **Stav:** Active · **Zdroj pravdy v repu:** `DECISIONS.md` (ADR-065), `docs/ai/effect-architecture-at-scale.md`
+
+<Info>
+  **TL;DR:** Nový serverový kód píšeme **Effect-first** (`effect@4.1.4`) ve 3 plochých vrstvách: čistá doména (`flixy-domain`) → operace a tenké fasády (`flixy-core`) → tenké routy a worker runtime (`apps/web`, `apps/workers-processor`). Každá tabulka má právě jednoho zapisovatele (**single-writer**).
+</Info>
+
+## 3 vrstvy a směr závislostí
+
+```mermaid
+flowchart TB
+  Apps["apps/web + apps/workers-processor (tenké loadery/akce, HTTP, BullMQ runtime)"] --> Core["packages/flixy-core (Effect služby, DB dotazy, porty/adaptéry, fasády)"]
+  Core --> Domain["packages/flixy-domain (čisté kontrakty, Effect Schema, stavové automaty, 0 IO)"]
+  Apps --> Domain
+  Core --> Drizzle["packages/flixy-drizzle (Drizzle PG schéma & migrace)"]
+```
+
+### Pravidla jednotlivých vrstev
+
+1. **`packages/flixy-domain`**
+   - Čisté TypeScript + Effect `Schema`, stavové přechody, validace, typované chyby a browser-safe subpathy (`/metadata`, `/document` bez importu Effectu).
+   - **0 DB, 0 HTTP, 0 `process.env`.**
+2. **`packages/flixy-core`**
+   - Doménové složky rozdělené podle odpovědnosti a **acyklického DAGu** (žádné cyklické importy mezi složkami).
+   - **Single-writer vlastnictví tabulek:** každou tabulku smí zapisovat jen jeden vlastník; přeshraniční zápis ve stejné DB transakci probíhá výhradně přes exportovaný Effect helper vlastníka (který převezme sdílený `Database` kontext z `Database.transaction`).
+   - **Veřejné fasády (`facades/`):** tenké `Context.Service` vrstvy rozdělené podle **trust boundary** (kdo volá — tvůrce, veřejný uživatel, checkout, admin, worker). Každá fasáda poskytuje `layerNoDeps` pro testy a `layer` pro produkci. Na hranici fasády se neočekávaná `DatabaseError` mění na defect (`Effect.orDie`), zatímco očekávané doménové chyby zůstávají typované.
+3. **`apps/web` a `apps/workers-processor`**
+   - Žádná složitá doménová logika ani raw SQL.
+   - `apps/web`: ověří session/oprávnění, zavolá fasádu přes `appRuntime` a mapuje výsledek na odpověď/UI.
+   - `apps/workers-processor`: registruje BullMQ joby a schedule do jediného `workerRuntime` (`ManagedRuntime.make`).
+
+## Automatické architektonické gardy („Executable Docs“)
+
+Místo spoléhání na lidskou paměť vynucujeme klíčová pravidla v CI:
+
+| Garda | Co hlídá | Kde žije |
+| --- | --- | --- |
+| **Single-writer & DAG test** | 1:1 vlastnictví všech 37 Emailing/Attribution tabulek (vč. raw SQL detekce), zákaz cyklů mezi složkami, zákaz `process.env` uvnitř `store-emailing`, zákaz `SKIP LOCKED` mimo `claim-and-send-batch.ts` | `packages/flixy-core/src/store-emailing/architecture.unit.test.ts` |
+| **Legacy frozen table fence** | Zákaz čtení i zápisu do 7 zmrazených legacy commerce tabulek v produkčním kódu | `pnpm verify:legacy-frozen-table-fence` |
+| **Client bundle guard** | Hlídá, že serverové knihovny (např. `luxon`, DB, Effect server moduly) neproniknou do klientského Vite bundlu | `pnpm --filter @flixydev/web build` |
+| **Oxlint Flixy rules** | Projektová pravidla (vč. `SKIP LOCKED`, zákazů zastaralých helperů) | `tools/oxlint/flixy/index.ts` |

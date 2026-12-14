@@ -1,97 +1,46 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Flixy Engineering Docs"
+description: "Interní architektonická, doménová a provozní mapa platformy Flixy."
 ---
 
-## Setting up
+Vítej v interní technické dokumentaci **Flixy** — B2B2C operačního systému pro online tvůrce (prodej, checkout, předplatné, fakturace, kurzy, komunity, webináře a nativní emailing).
 
-Get your documentation site up and running in minutes.
+Tento portál je navržený tak, aby každý vývojář (nebo AI agent) do **5 minut** pochopil mentální model systému, hranice vlastnictví dat, klíčové invarianty a přesný soubor v kódu, kde začít číst.
 
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
+## Kde začít
 
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Jak Flixy funguje" icon="map" href="/start-here/system-overview">
+    C4 kontext, kontejnery, monorepo balíky a tok dat napříč platformou.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Doménový slovník & pastičky" icon="book-open" href="/start-here/glossary">
+    User vs. StoreCustomer, Order vs. Subscription vs. Invoice a pojmy, které se nejčastěji pletou.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Effect architektura (ADR-065)" icon="layers" href="/architecture/effect-layering">
+    3-vrstvá architektura (domain → core → apps), single-writer pravidlo a automatické gardy.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Legacy & Na co nesahat" icon="shield-alert" href="/legacy/do-not-touch">
+    7 zmrazených legacy tabulek, deprecated sessions a vzory, které nekopírovat.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Domény & Provoz
 
-Everything you need to create world-class documentation.
+<CardGroup cols={2}>
+  <Card title="Emailing V1 — Přehled & Architektura" icon="mail" href="/domains/emailing/overview">
+    Nativní marketingový emailing (ADR-070): 3 vrstvy, 6 fasád, 36 tabulek a dedikovaný AWS SES účet.
+  </Card>
+  <Card title="Emailing V1 — Klíčové toky" icon="git-branch" href="/domains/emailing/flows">
+    Diagramy aktivace, odesílání kampaní, SNS zpětné vazby, kliků/atribuce a GDPR výmazu.
+  </Card>
+  <Card title="Emailing V1 — Business pravidla" icon="scale" href="/domains/emailing/business-rules">
+    Souhlasy, DOI, duální Circuit Breaker, Platform Billing (ADR-068) a matice oprávnění.
+  </Card>
+  <Card title="Emailing V1 — Provoz, Env & Deploy" icon="rocket" href="/domains/emailing/operations">
+    Kompletní tabulka env proměnných, 11 BullMQ front, alarmy a zero-downtime deployment guide.
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
-
-## Need inspiration?
-
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Tip>
+  Hledáš rychlý zásah při produkčním problému? Přejdi rovnou na záložku **Ops & Runbooky** nebo na [Emailing — Incident Runbook](/runbooks/emailing-incidents).
+</Tip>

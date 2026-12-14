@@ -1,43 +1,25 @@
-# Mintlify Starter Kit
+# Flixy Engineering Docs
 
-Use the starter kit to get your docs deployed and ready to customize.
+Interní technická, architektonická a provozní dokumentace platformy **Flixy** (Mintlify).
 
-Click the green **Use this template** button at the top of this repo to copy the Mintlify starter kit. The starter kit contains examples with
+## Lokální náhled
 
-- Guide pages
-- Navigation
-- Customizations
-- API reference pages
-- Use of popular components
-
-**[Follow the full quickstart guide](https://starter.mintlify.com/quickstart)**
-
-## Development
-
-Install the [Mintlify CLI](https://www.npmjs.com/package/mint) to preview your documentation changes locally. To install, use the following command:
-
-```
-npm i -g mint
+```bash
+npx mint dev
 ```
 
-Run the following command at the root of your documentation, where your `docs.json` is located:
+Portál běží na `http://localhost:3000` a změny v `.mdx` a `docs.json` se načítají živě.
 
-```
-mint dev
-```
+## Struktura portálu
 
-View your local preview at `http://localhost:3000`.
+- `start-here/` — Onboarding (přehled systému, monorepo, doménový slovník)
+- `domains/` — Doménové dokumentace podle bounded contextů (vzor: `domains/emailing/`)
+- `architecture/` — Průřezová architektonická pravidla a ADRs
+- `runbooks/` — Provozní postupy a incident playbooky
+- `legacy/` — Zmrazené tabulky, deprecated moduly a co nekopírovat
 
-## Publishing changes
+## Pravidla pro údržbu
 
-Install our GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app) to propagate changes from your repo to your deployment. Changes are deployed to production automatically after pushing to the default branch.
-
-## Need help?
-
-### Troubleshooting
-
-- If your dev environment isn't running: Run `mint update` to ensure you have the most recent version of the CLI.
-- If a page loads as a 404: Make sure you are running in a folder with a valid `docs.json`.
-
-### Resources
-- [Mintlify documentation](https://mintlify.com/docs)
+- Dokumentujeme **hranice, invarianty, toky, PROČ a provoz** — ne rozpis jednotlivých funkcí či sloupců (zdrojem pravdy je kód a Drizzle schéma).
+- Každá doména drží stejnou 4stránkovou strukturu (`overview`, `flows`, `business-rules`, `operations`).
+- Při změně chování, env proměnné nebo invariantu aktualizuj odpovídající stránku zároveň se změnou kódu.

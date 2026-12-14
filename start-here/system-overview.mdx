@@ -1,0 +1,56 @@
+---
+title: "Jak Flixy funguje (Přehled systému)"
+description: "C4 přehled kontextu, procesů, datových úložišť a struktury monorepa."
+---
+
+**Vlastník:** Core Engineering · **Stav:** Active · **Zdroj pravdy v repu:** `AGENTS.md`, `docs/ai/product-context.md`, `DECISIONS.md`
+
+<Info>
+  **TL;DR:** Flixy je **B2B2C platforma pro online tvůrce** zaměřená na CZ/EU trh. Tvůrce (B2B) spravuje obchody, produkty, fakturaci a marketing; kupující (B2C) nakupuje přes hostovaný nebo embedovaný checkout a konzumuje digitální obsah (kurzy, komunity, webináře, schůzky).
+</Info>
+
+## C4 Kontext a Kontejnery
+
+```mermaid
+flowchart LR
+  Creator["Tvůrce / Admin (Web UI)"] --> Web["apps/web (React Router 7 + Vite)"]
+  Buyer["Kupující / Odběratel (Storefront / Embed / Email)"] --> Web
+
+  Web --> PG[("PostgreSQL 15 (RDS hlavní + analytics)")]
+  Web --> Redis[("Redis 6.2+ (BullMQ + rate-limits + cache)")]
+  Web --> S3[("AWS S3 / Cloudflare R2")]
+
+  Redis --> Workers["apps/workers-processor (BullMQ + Effect runtime)"]
+  Workers --> PG
+  Workers --> S3
+
+  Web -.-> Stripe["Stripe Connect (platby & předplatné)"]
+  Workers -.-> Mailer["Transakční SES / Ecomail (flixy-mailer)"]
+  Workers -.-> MktSes["Dedikovaný Marketing AWS SES účet (ADR-070)"]
+  Workers -.-> Fakturoid["Fakturoid / Pohoda / VIES"]
+  MktSes -.->|"SNS webhook"| Web
+```
+
+## Mapa monorepa
+
+Nový serverový kód se řídí pravidlem **ADR-065 (Effect-first)** — čisté kontrakty žijí v `flixy-domain`, operace a DB dotazy v `flixy-core`, a aplikace (`web`, `workers-processor`) drží pouze tenké routy, adaptéry a runtime.
+
+| Cesta | Vlastnictví | Rychlá lokální kontrola |
+| --- | --- | --- |
+| `apps/web` | React Router 7 + Vite webová aplikace (tenké loadery/akce, UI, veřejné webhooky) | `(cd apps/web && ./node_modules/.bin/react-router typegen && ../../node_modules/.bin/tsc --noEmit)` |
+| `apps/workers-processor` | BullMQ background workery, crony a Effect job runtime | `pnpm --filter @flixydev/workers-processor typecheck` |
+| `packages/flixy-domain` | Čisté doménové kontrakty, Effect `Schema`, browser-safe metadata (0 IO, 0 DB) | `pnpm --filter @flixydev/flixy-domain typecheck` |
+| `packages/flixy-core` | Effect služby, use-casy, Drizzle dotazy, integrace | `pnpm --filter @flixydev/flixy-core typecheck` |
+| `packages/flixy-drizzle` | Drizzle PostgreSQL schéma, migrace a seedery (jediný vlastník DB schématu) | `pnpm --filter @flixydev/flixy-drizzle typecheck` |
+| `packages/flixy-emails` | React Email šablony (transakční i marketingový renderer `src/marketing/`) | `pnpm --filter @flixydev/flixy-emails build` |
+| `packages/flixy-mailer` | Transakční emailový outbox (přísně oddělený od marketingového emailingu) | `pnpm --filter @flixydev/flixy-mailer typecheck` |
+| `packages/flixy-ui` | Design systém `@flixydev/flixy-ui/system/*` a sémantické tokeny `fx-*` | `pnpm --filter @flixydev/flixy-ui typecheck` |
+| `packages/flixy-locales` | `cs` / `en` i18n JSON namespaces (edituj `.json`, nikdy `.d.ts`) | `pnpm --filter @flixydev/flixy-locales typecheck` |
+
+## Klíčové provozní vlastnosti
+
+- **Multi-tenancy:** Obchody běží na Flixy doméně (`moje.flixy.cz/<storeSlug>`) nebo na **vlastní ověřené doméně** tvůrce (Caddy). Všechny dotazy musí být vždy filtrované ověřeným `storeId` / `organizationId`.
+- **Checkout:** Hostovaný na stránce obchodu nebo **embedovaný** přes iFrame (`/api/embed/...`).
+- **Platby:** **Stripe Connect** — každý obchod má vlastní připojený Stripe účet.
+- **Migrace a deploy:** Render v kroku **Pre-Deploy** spouští `docker/migrate.sh` přesně jednou před startem nových instancí `web` a `workers-processor`. Schéma musí být vždy zpětně kompatibilní (expand/contract).
+- **Emailová izolace:** Transakční emaily (`flixy-mailer`) a marketingový Emailing V1 (`store-emailing`) jsou **fyzicky oddělené** — marketing běží na vlastním dedikovaném AWS účtu se samostatným SES, SNS webhookem a supresemi.

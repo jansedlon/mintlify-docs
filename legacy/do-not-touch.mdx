@@ -1,0 +1,34 @@
+---
+title: "Legacy & Deprecations (Na co nesahat)"
+description: "Seznam zmrazených tabulek, zastaralých modulů a vzorů, které se v novém kódu nesmí kopírovat."
+---
+
+**Vlastník:** Core Engineering · **Stav:** Active · **Zdroj pravdy v repu:** `AGENTS.md`, `docs/ai/legacy-map.md`
+
+<Warning>
+  Existující kód v repozitáři je důkazem historického chování a zpětné kompatibility — **není automaticky vzorem preferované architektury**. Následující tabulky a moduly nikdy nekopíruj do nového kódu.
+</Warning>
+
+## 7 zmrazených legacy commerce tabulek
+
+Tyto tabulky jsou **zmrazená historie** — žádný produkční kód z nich nesmí číst ani do nich zapisovat (stará ID se překládají přes legacy ID sloupce na V2 řádcích). Hranici hlídá CI příkaz `pnpm verify:legacy-frozen-table-fence`.
+
+- `StoreOrder` → použij `Order`
+- `StoreProductSubscription` → použij `CustomerSubscription`
+- `StoreProduct` → použij `CatalogProduct` / `Offer`
+- `StoreProductPrice` → použij V2 ceny na `Offer`
+- `StoreProductUpSell` → použij V2 upsell / funnel vazby
+- `StorePageUrgency` → použij V2 urgency
+- `DiscountCodeToStoreProduct` → použij V2 slevové vazby na `Offer`
+
+## Zastaralé vzory a jejich náhrady
+
+| Zastaralé (nepoužívat) | Preferovaná náhrada |
+| --- | --- |
+| `memberSessionStorage`, `memberSessions`, `logoutMember`, tabulka `Member` | Jediné session úložiště `userSessions`, tabulka `User` a V2 auth helpery (`requireUserV2`, `requireMemberV2`, `requireAdmin`, `requireAdminOrSubadmin` z `#app/utils/permissions.server.ts`). |
+| Model `Customer` | **`StoreCustomer`** (kupující vázaný na `storeId`). |
+| Prisma klient / Prisma schémata | **Drizzle** (`packages/flixy-drizzle`) — Prisma byla kompletně odstraněna. |
+| `apps/web/app/features/invoice/` (legacy fakturace) | `apps/web/app/features/invoicing-v2/` + `packages/flixy-core/src/invoicing/`. |
+| Legacy `SendEmail` fronta pro nové transakční emaily | Outbox pipeline `packages/flixy-mailer`. |
+| Staré transakční AWS SES / `Email` / `SuppressionList` pro marketing | Dedikovaný marketingový `store-emailing` stack (ADR-070, 2. AWS účet). |
+| Nové indexy na `Order` a `Payment` kvůli Emailingu | Zakázáno — segmentace čte projekce `EmailingContactPurchaseFact` a `EmailingContactCommerceRollup`. |
