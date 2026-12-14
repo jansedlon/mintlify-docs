@@ -1,0 +1,113 @@
+---
+title: "Emailing V1 — Produkční Deployment Guide"
+sidebarTitle: "Deployment Guide"
+description: "Krok za krokem zero-downtime nasazení Emailingu V1 na produkci, 11 BullMQ front a provozní alarmy."
+---
+
+<Info>
+  Celý postup je navržený jako **100 % zero-downtime** — bez zamykání živých tabulek, bez zásahu do RDS instance a bez ovlivnění neaktivních obchodů. Přehled všech env proměnných najdeš v [Env proměnné](/domains/emailing/env-vars).
+</Info>
+
+## Postup nasazení (Fáze 0 → 6)
+
+<Steps>
+  <Step title="Fáze 0 — AWS Infrastruktura (CDK) a SES účet">
+    **1. Dedikovaný marketingový AWS účet (`141792611978`, `eu-central-1`):**
+    ```bash
+    AWS_PROFILE="flixy-marketing-prod" pnpm cdk diff MarketingEmailingStack-prod
+    AWS_PROFILE="flixy-marketing-prod" pnpm cdk deploy MarketingEmailingStack-prod
+    ```
+    - Vytvoří IAM uživatele `flixy-prod-marketing-emailing-user` (+ SESv2 policy), SNS topic `flixy-prod-marketing-ses-events` (+ HTTPS subscription + SQS DLQ) a CloudWatch alarmy.
+    - Ručně v AWS IAM vygeneruj access key + secret pro `flixy-prod-marketing-emailing-user`.
+    - Potvrď emailovou subscription pro `flixy-prod-marketing-ses-alarms`.
+    - Ověř **SES Production Access** (`50 000 emailů / 24h`, `14 emailů / s`, à-la-carte billing).
+
+    **2. Hlavní produkční AWS účet (`960419177316`, `eu-central-1`):**
+    ```bash
+    AWS_PROFILE="flixy-prod" pnpm cdk diff MainStack-prod
+    AWS_PROFILE="flixy-prod" pnpm cdk deploy MainStack-prod
+    ```
+    - Přidá na `flixy-private-prod` 14denní S3 lifecycle pravidlo `expire-emailing-csv-after-14-days` (jen pro prefix `emailing/`) a 2 read-only CloudWatch alarmy (`CPUCreditBalance < 40`, `BurstBalance < 30`).
+    - **Žádný zásah do RDS instance, žádný reboot, 0 downtime.**
+  </Step>
+
+  <Step title="Fáze 1 — Pre-deploy SQL na produkční PostgreSQL (PŘED mergem)">
+    Produkční `/migrate.sh` spouští `emailing-preflight.mjs` a zablokuje deploy, pokud některý ze 7 aditivních indexů chybí nebo není validní.
+
+    Spusť z kořene monorepa v autocommit režimu s TLS (**nikdy** `--single-transaction`):
+    ```bash
+    psql "$PROD_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/flixy-drizzle/drizzle/main/predeploy/0056-indexes.sql
+    ```
+
+    Ověř **0 neplatných indexů**:
+    ```sql
+    SELECT indexrelid::regclass, indisvalid
+    FROM pg_index
+    WHERE NOT indisvalid;
+    ```
+
+    Zkontroluj také, že `DATABASE_URL` na Renderu neobsahuje `?options=...` (přepsalo by `lock_timeout=5s`).
+  </Step>
+
+  <Step title="Fáze 2 — Env proměnné na Renderu (web + workers-processor)">
+    Vygeneruj dva nezávislé 32B klíče a bezpečně je zálohuj:
+    ```bash
+    openssl rand -hex 32   # -> EMAILING_HMAC_SECRET
+    openssl rand -hex 32   # -> EMAILING_SUPPRESSION_HMAC_KEY_V1 (nikdy neztratit!)
+    ```
+
+    Nastav **shodně na `web` i `workers-processor`** (detailní popis v [Env proměnné](/domains/emailing/env-vars)):
+    - `MARKETING_AWS_ACCOUNT_ID=141792611978`
+    - `MARKETING_AWS_ACCESS_KEY_ID` + `MARKETING_AWS_SECRET_ACCESS_KEY`
+    - `MARKETING_SES_SNS_TOPIC_ARN=arn:aws:sns:eu-central-1:141792611978:flixy-prod-marketing-ses-events`
+    - `MARKETING_SES_MAX_SENDS_PER_SECOND=12`
+    - `EMAILING_HMAC_SECRET` + `EMAILING_SUPPRESSION_HMAC_KEY_V1`
+    - `STORAGE_EMAILING_CSV_CONNECTION` *(shodná s `STORAGE_INVOICE_ARTIFACTS_CONNECTION`)*
+    - `STORAGE_EMAILING_CSV_BUCKET=flixy-private-prod`
+
+    Ověř shodu `DOMAIN_URL` (`https://moje.flixy.cz`) a `CDN_URL` na obou službách.
+  </Step>
+
+  <Step title="Fáze 3 — Merge do main a Render Pre-Deploy">
+    1. Mergni `feat/emailing` do `main` po zeleném CI.
+    2. Render Pre-Deploy spustí `/migrate.sh` → `emailing-preflight.mjs` (`ready`, `lock_timeout=5s`) → Drizzle migrace `0055` a `0056`.
+    3. Nastartují nové instance `web` a `workers-processor` (všech 9 Emailing worker modulů je fail-fast — chyba při startu ponechá běžet předchozí zdravou verzi).
+  </Step>
+
+  <Step title="Fáze 4 — Ověření infrastruktury hned po deployi">
+    1. **SNS Subscription:** v AWS Console (`141792611978` → SNS → `flixy-prod-marketing-ses-events`) ověř stav `Confirmed` pro `https://moje.flixy.cz/api/webhooks/sns-marketing-email-event` (případně klikni **Request confirmation**).
+    2. **11 BullMQ front v Prometheu:**
+       - `EmailingActivationBackfill`, `EmailingBulkAction`, `EmailingCsvImport`, `EmailingSendDoi`, `EmailingDnsSweep`
+       - `EmailingCampaignScheduler`, `EmailingCampaignDispatchBatch`, `EmailingCampaignLeaseSweep`
+       - `EmailingSnsIngestBatch`, `EmailingClickFlush`, `EmailingRetentionSweep`
+    3. **Regresní smoke check:** ověř checkout, fakturaci a transakční emaily v Sentry.
+  </Step>
+
+  <Step title="Fáze 5 — Platform Billing (ADR-068) a pilot na vlastním obchodě">
+    1. V `/admin/billing` nastav všechny 3 feature klíče (`emailing-enabled`, `email-subscribers-count` jako `METERED_CAP`, `emails-sent-count` jako `METERED_OVERAGE`) a zapni `emailing-enabled` na pilotním obchodě.
+    2. Ověř pilotní E2E checklist:
+       - Aktivace + doběhnutí `EmailingActivationBackfill` (`ACTIVATING → ACTIVE`).
+       - Ověření domény (DNS `VERIFIED`) + povinná právní patička.
+       - Odeslání testu i kampaně na Gmail/Seznam → v hlavičkách zkontroluj `DKIM-Signature: PASS` a obě hlavičky `List-Unsubscribe` + `List-Unsubscribe-Post` v `h=` (RFC 8058).
+       - Klik (`/r/e/:token` + `EmailingClickFlush`), one-click `POST` odhlášení a 15min undo.
+       - SNS `Delivery` + testovací hard bounce (suprese).
+       - CSV import + stažení reportu chyb z `flixy-private-prod` (`emailing/`).
+       - Checkout opt-in (hostovaný i embed), DOI, atribuce a billing metry.
+  </Step>
+
+  <Step title="Fáze 6 — GA a navýšení SES kvóty">
+    - Aktualizuj veřejné DPA o `EmailingErasedSuppression` a subprocesora AWS SES `eu-central-1`.
+    - Po odeslání prvních tisíců čistých emailů požádej AWS Support o navýšení send rate nad `14/s` a zvedni `MARKETING_SES_MAX_SENDS_PER_SECOND`.
+  </Step>
+</Steps>
+
+## Provozní alarmy (Prometheus & CloudWatch)
+
+| Zdroj | Podmínka | Význam |
+| --- | --- | --- |
+| Prometheus | `bullmq_waiting_jobs{queue="EmailingSnsIngestBatch"} > 200` (5m) | Zpoždění zpracování SNS eventů |
+| Prometheus | `bullmq_waiting_jobs{queue="EmailingClickFlush"} > 50` | Zpoždění ukládání kliků z Redisu |
+| Prometheus | `bullmq_waiting_jobs{queue="EmailingActivationBackfill"} > 20` (15m) | Backlog aktivací obchodů |
+| Prometheus | Přírůstek `bullmq_jobs_failed_total{queue=~"Emailing.*"}` | Selhávající emailing joby |
+| CloudWatch (`141792611978`) | Bounce / Complaint alarmy nebo zprávy v SNS DLQ | Reputace nebo výpadek SNS webhooku |
+| CloudWatch (`960419177316`) | `CPUCreditBalance < 40` nebo `BurstBalance < 30` | Docházející RDS burst kredity |

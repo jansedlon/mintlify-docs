@@ -1,9 +1,8 @@
 ---
 title: "Emailing V1 — Přehled & Datový model"
+sidebarTitle: "Přehled & Datový model"
 description: "Architektura nativního marketingového emailingu (ADR-070): hranice, 3 vrstvy, 6 fasád, 36 tabulek a kde začít číst kód."
 ---
-
-**Vlastník:** Emailing / Core Engineering · **Stav:** Active (V1, ADR-070) · **Kód:** `packages/flixy-core/src/store-emailing/`, `packages/flixy-domain/src/store-emailing/`, `apps/web/app/features/store-emailing/`
 
 <Info>
   **TL;DR:** Flixy Emailing V1 umožňuje tvůrcům spravovat souhlasy, seznamy, štítky a dynamické segmenty nad stávající `StoreCustomer` audiencí, psát kampaně v blokovém TipTap editoru s nativními `Offer` / `DiscountCode` kartami a rozesílat je z vlastní ověřené domény přes **2. dedikovaný AWS SES účet** s přímou 7denní atribucí tržeb.
@@ -11,21 +10,21 @@ description: "Architektura nativního marketingového emailingu (ADR-070): hrani
 
 ## Hranice systému (In Scope / Out of Scope)
 
-<CardGroup cols={2}>
-  <Card title="Co Emailing V1 vlastní" icon="check">
-    - Audience & souhlasy (`SUBSCRIBED` / `PENDING` DOI / `UNSUBSCRIBED` / `SUPPRESSED`) + GDPR Art. 17 výmaz.
-    - Seznamy, štítky, dynamické segmenty a privátní CSV importy/suprese.
-    - Odesílací domény (DNS + AWS SESv2 Tenants), warm-up stupně a duální Circuit Breaker.
-    - TipTap blokový editor, šablony, český 5. pád (`firstNameVocative`), rozesílka v batchích, kliky a 7d atribuce tržeb.
-    - Platform Billing limity (`emailing-enabled`, `email-subscribers-count`, `emails-sent-count`).
-  </Card>
-  <Card title="Co je striktně oddělené / mimo V1" icon="ban">
-    - **Transakční emaily (`packages/flixy-mailer`)** — jiný AWS účet, jiné fronty, jiný suppression seznam.
-    - **Externí ESP integrace** (`Ecomail`, `SmartEmailing`, `MailerLite`) — běží dál paralelně jako opt-in.
-    - **Neaktivní obchody** — **0 řádků** v `Emailing*` tabulkách a **0 nových indexů** na `Order` a `Payment`.
-    - **Změna emailu na kontaktu** (`changeContactEmail`) a více-krokové automatizace (mimo V1).
-  </Card>
-</CardGroup>
+<Tabs>
+  <Tab title="Co Emailing V1 vlastní">
+    - **Audience & souhlasy:** stavy `SUBSCRIBED` / `PENDING` DOI / `UNSUBSCRIBED` / `SUPPRESSED` a okamžitý GDPR Art. 17 výmaz.
+    - **Segmentace & importy:** seznamy, štítky, dynamické segmenty a privátní CSV importy/suprese přes S3.
+    - **Doručitelnost:** odesílací domény (DNS + AWS SESv2 Tenants), warm-up stupně a duální Circuit Breaker.
+    - **Kampaně & atribuce:** TipTap blokový editor, nativní `Offer`/`DiscountCode` bloky, český 5. pád (`firstNameVocative`), batch rozesílka, kliky a 7denní atribuce tržeb.
+    - **Billing:** Platform Billing limity (`emailing-enabled`, `email-subscribers-count`, `emails-sent-count`).
+  </Tab>
+  <Tab title="Co je striktně oddělené / mimo V1">
+    - **Transakční emaily (`packages/flixy-mailer`):** jiný AWS účet, jiné fronty i jiný suppression seznam.
+    - **Externí ESP integrace (`Ecomail`, `SmartEmailing`, `MailerLite`):** běží dál paralelně jako opt-in.
+    - **Neaktivní obchody:** 0 řádků v `Emailing*` tabulkách a **0 nových indexů** na `Order` a `Payment`.
+    - **Mimo rozsah V1:** změna emailu na kontaktu (`changeContactEmail`) a vícekrokové automatizace.
+  </Tab>
+</Tabs>
 
 ## 3-vrstvá architektura a acyklický DAG
 
@@ -33,36 +32,11 @@ Oblast `store-emailing` je postavená striktně podle [ADR-065](/architecture/ef
 
 ```mermaid
 flowchart TB
-  subgraph Apps["Aplikace (tenké vstupy)"]
-    Web["apps/web (routy, UI, SNS webhook, /r/e/:token)"]
-    Workers["apps/workers-processor (9 modulů, 11 BullMQ front)"]
-  end
+  Web["apps/web (UI, routy, SNS webhook, /r/e/:token)"] --> Facades["6 tenkých fasád (R = never · trust boundaries)"]
+  Workers["apps/workers-processor (9 modulů, 11 BullMQ front)"] --> Facades
 
-  subgraph Facades["packages/flixy-core/src/store-emailing/facades (6 fasád, R = never)"]
-    FA["EmailingCreatorAudience"]
-    FC["EmailingCreatorCampaigns"]
-    FP["EmailingPublic"]
-    FX["EmailingCheckout"]
-    FAD["EmailingAdmin"]
-    FW["EmailingWorkers"]
-  end
-
-  subgraph Core["Doménové složky (striktní DAG + single-writer)"]
-    Admin["admin/"] --> Dispatch["dispatch/"]
-    Dispatch --> Campaigns["campaigns/"]
-    Campaigns --> Senders["senders/"]
-    Campaigns --> Segments["segments/"]
-    Senders --> Audience["audience/"]
-    Audience --> Contracts["contracts/ + ports/ (LEAF)"]
-    Segments --> Contracts
-  end
-
-  Domain["packages/flixy-domain/src/store-emailing (0 IO, browser-safe /metadata & /document)"]
-
-  Web --> Facades
-  Workers --> Facades
-  Facades --> Core
-  Core --> Domain
+  Facades --> DAG["admin → dispatch → campaigns → senders / segments → audience → contracts & ports"]
+  DAG --> Domain["flixy-domain/store-emailing (0 IO · browser-safe /metadata & /document)"]
   Web --> Domain
 ```
 

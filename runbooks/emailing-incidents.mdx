@@ -1,9 +1,8 @@
 ---
 title: "Emailing V1 — Incident Runbook"
+sidebarTitle: "Incident Runbook"
 description: "Rychlé zásahy pro 3 hodiny ráno: nouzové zastavení rozesílky, SNS lag, zaseknutá kampaň, retence a rollback."
 ---
-
-**Vlastník:** Ops / Core Engineering · **Stav:** Active · **Související:** [Provoz, Env & Deployment Guide](/domains/emailing/operations)
 
 <Warning>
   **Pravidlo č. 1 při každém incidentu:** Nikdy nemaž `EMAILING_HMAC_SECRET` ani `EMAILING_SUPPRESSION_HMAC_KEY_V1`. Ztratil bys ověřování odhlašovacích odkazů a GDPR ochranu proti znovunahrání vymazaných adres.
@@ -55,7 +54,7 @@ Použij při reputačním incidentu, nechtěné rozesílce nebo problému s mark
   </Accordion>
 
   <Accordion title="Pre-deploy migrace 0056 spadla nebo preflight blokuje deploy">
-    - **Chyba `missing / invalid index`:** spusť znovu [predeploy 0056-indexes.sql](/domains/emailing/operations) po kontrole neplatných indexů (`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`). Neplatný index nejprve smaž přes `DROP INDEX CONCURRENTLY`.
+    - **Chyba `missing / invalid index`:** spusť znovu [predeploy 0056-indexes.sql](/domains/emailing/deployment) po kontrole neplatných indexů (`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`). Neplatný index nejprve smaž přes `DROP INDEX CONCURRENTLY`.
     - **Chyba `lock_timeout` (5s):** živá dlouhá transakce blokovala DDL zámek. Zkontroluj `pg_stat_activity` a deploy jednoduše opakuj.
     - **Chyba `DATABASE_URL options`:** odstraň query parametr `?options=` z `DATABASE_URL`.
     - **Nikdy** ručně neupravuj tabulku `drizzle.__drizzle_migrations`.

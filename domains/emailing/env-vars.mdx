@@ -1,0 +1,133 @@
+---
+title: "Emailing V1 — Environment proměnné"
+sidebarTitle: "Env proměnné"
+description: "Roztříděná reference všech proměnných prostředí, které ovládají nebo ovlivňují Emailing V1."
+---
+
+<Warning>
+  Všechny emailingové proměnné musí mít **shodnou hodnotu** na **`web` i `workers-processor`** v rámci daného prostředí (`dev` / `prod`).
+</Warning>
+
+## 1. Provoz a nouzové zastavení (Kill-switch)
+
+<ParamField path="EMAILING_SENDING_ENABLED" type="boolean" default="true">
+  Jediný provozní přepínač. Nastavením na `false` + restartem obou služeb okamžitě zastaví nové kampaně, dávky, DOI i testovací emaily. Odhlášení, SNS ingest, GDPR výmaz a retence běží dál. Přístup tvůrců řídí výhradně ADR-068 entitlement `emailing-enabled`.
+</ParamField>
+
+## 2. Dedikovaný marketingový AWS SES účet a SNS feedback
+
+<ParamField path="MARKETING_AWS_ACCOUNT_ID" type="string" required>
+  12místné AWS Account ID (CDK output `MarketingAwsAccountId`).
+  - `dev`: `309085753502`
+  - `prod`: `141792611978`
+</ParamField>
+
+<ParamField path="MARKETING_AWS_ACCESS_KEY_ID" type="string" required>
+  IAM access key pro uživatele `flixy-{dev,prod}-marketing-emailing-user`. Nikdy nekopírovat transakční `AWS_*` klíče.
+</ParamField>
+
+<ParamField path="MARKETING_AWS_SECRET_ACCESS_KEY" type="string" required>
+  IAM secret key k výše uvedenému marketingovému uživateli.
+</ParamField>
+
+<ParamField path="MARKETING_SES_SNS_TOPIC_ARN" type="string" required>
+  Standard SNS topic ARN ve stejném účtu a regionu (ověřuje podpis webhooku `POST /api/webhooks/sns-marketing-email-event`).
+  - `dev`: `arn:aws:sns:eu-central-1:309085753502:flixy-dev-marketing-ses-events`
+  - `prod`: `arn:aws:sns:eu-central-1:141792611978:flixy-prod-marketing-ses-events`
+</ParamField>
+
+<ParamField path="MARKETING_SES_MAX_SENDS_PER_SECOND" type="integer" default="150">
+  Globální Redis rate-limit odesílání napříč všemi obchody. **V `prod` nastavit `12`** (pod aktuální kvótu `14/s` účtu `141792611978`) a zvednout až po navýšení kvóty. V `dev` sandboxu např. `1`.
+</ParamField>
+
+<ParamField path="MARKETING_AWS_REGION" type="string" default="eu-central-1">
+  AWS region marketingového SES účtu (CDK output `MarketingAwsRegion`).
+</ParamField>
+
+<ParamField path="MARKETING_SES_CONFIG_SET_PREFIX" type="string" default="flixy-mkt-">
+  Prefix per-store SES Configuration Setů (`flixy-mkt-<storeId>`). Musí odpovídat CDK SNS resource policy.
+</ParamField>
+
+<ParamField path="MARKETING_SES_IP_POOL_NAME" type="string">
+  **Nechat nenastavené** pro výchozí sdílené AWS IP (`$0`). Nastavit až po založení dedikovaného `MANAGED` IP poolu.
+</ParamField>
+
+## 3. Kryptografie a rotace klíčů
+
+<ParamField path="EMAILING_HMAC_SECRET" type="string" required>
+  Aktivní 32B+ tajemství (`openssl rand -hex 32`) pro podpis kliků (`/r/e/:token`), odhlášení, 15min undo a DOI tokenů.
+</ParamField>
+
+<ParamField path="EMAILING_HMAC_KEY_VERSION" type="integer" default="1">
+  Číslo aktivní verze podpisového klíče (`>= 1`). Zvýšit při rotaci.
+</ParamField>
+
+<ParamField path="EMAILING_HMAC_SECRET_PREVIOUS" type="string">
+  Předchozí podpisový klíč (verze `N-1`) pro ověřování již odeslaných odkazů během rotace.
+</ParamField>
+
+<ParamField path="EMAILING_HMAC_KEY_ARCHIVE" type="json" default="{}">
+  JSON mapa starších verzí (`< N-1`), např. `{"1":"<secret>"}`. Odhlášení neexpiruje — starý klíč nikdy nezahazuj.
+</ParamField>
+
+<ParamField path="EMAILING_SUPPRESSION_HMAC_KEY_V1" type="string" required>
+  Nezávislý 32B+ klíč pro `EmailingErasedSuppression.emailHmac` (GDPR Art. 17 výmaz). **Nikdy neztratit ani nepřepisovat.**
+</ParamField>
+
+<ParamField path="EMAILING_SUPPRESSION_HMAC_KEY_V2 / _V3" type="string">
+  Další verze klíče pro GDPR supresi (při rotaci nejdřív zpřístupnit čtenářům, až pak přepnout verzi zápisu).
+</ParamField>
+
+<ParamField path="EMAILING_SUPPRESSION_HMAC_KEY_VERSION" type="1 | 2 | 3" default="1">
+  Aktivní verze pro zápis GDPR suprese. Čtení vždy kontroluje všechny nakonfigurované verze.
+</ParamField>
+
+## 4. Úložiště (CSV importy a obrázky v emailech)
+
+<ParamField path="STORAGE_EMAILING_CSV_CONNECTION" type="string" required>
+  Název existujícího privátního S3 připojení — stejná hodnota jako `STORAGE_INVOICE_ARTIFACTS_CONNECTION` (čte `STORAGE_CONNECTION_<NAME>_*`). Bez něj aplikace nastartuje, ale CSV import/export chyb je vypnutý.
+</ParamField>
+
+<ParamField path="STORAGE_EMAILING_CSV_BUCKET" type="string" required>
+  Privátní S3 bucket s 14denní expirací jen pro prefix `emailing/`.
+  - `dev`: `flixy-private-dev`
+  - `prod`: `flixy-private-prod`
+</ParamField>
+
+<ParamField path="CDN_URL" type="url" required>
+  Sdílený veřejný origin pro obrázky vložené do emailů. **Musí být shodný na `web` i `workers-processor`** (revalidace obrázků při odesílání). Volitelně přepsatelný rolí `STORAGE_PUBLIC_MEDIA_CONNECTION` / `_BUCKET` / `_PUBLIC_URL`.
+</ParamField>
+
+## 5. Sdílené platformní env & lokální adaptéry
+
+<Tabs>
+  <Tab title="Sdílené platformní (už existují)">
+    <ParamField path="DOMAIN_URL" type="url" required>
+      Kanonický HTTPS origin (`https://dev.flixy.cz` / `https://moje.flixy.cz`) pro veřejné odkazy v emailech.
+    </ParamField>
+    <ParamField path="QUEUE_REDIS_URL / REDIS_URL" type="url" required>
+      Redis 6.2+ bez evikce pro 11 BullMQ front, rate-limit a click buffer (`QUEUE_REDIS_URL` má přednost).
+    </ParamField>
+    <ParamField path="DATABASE_URL" type="url" required>
+      Hlavní PostgreSQL bez query parametru `?options=`. Role workeru potřebuje vlastnictví tabulek pro retenci a partice.
+    </ParamField>
+    <ParamField path="APP_ENV" type="enum" required>
+      V `production` tvrdě blokuje start s `MARKETING_SES_TRANSPORT != aws` nebo `EMAILING_FAKE_DNS=true`.
+    </ParamField>
+  </Tab>
+  <Tab title="Lokální vývoj & testy (v prod blokováno)">
+    <ParamField path="MARKETING_SES_TRANSPORT" type="aws | mailpit | memory" default="aws">
+      Výběr transportu. Při `mailpit` se po odeslání automaticky emitují syntetické `Delivery` eventy do `EmailingSnsIngestBatchJob`.
+    </ParamField>
+    <ParamField path="MARKETING_MAILPIT_API_URL" type="url" default="http://localhost:8025">
+      HTTP API lokálního Mailpitu.
+    </ParamField>
+    <ParamField path="EMAILING_FAKE_DNS" type="boolean" default="false">
+      `true` přeskočí reálné DNS dotazy při lokálním testování domén.
+    </ParamField>
+  </Tab>
+</Tabs>
+
+<Note>
+  **Odstraněné rollout přepínače (už neexistují — nenastavovat):** `EMAILING_SCHEMA_READY`, `EMAILING_WORKERS_ENABLED`, `EMAILING_ACTIVATION_ENABLED`, `EMAILING_ACTIVATION_STORE_IDS`, `EMAILING_OFFER_CAPABILITY_WRITES_ENABLED`. Všech 9 worker modulů se registruje automaticky (fail-fast) a přístup tvůrců řídí ADR-068.
+</Note>

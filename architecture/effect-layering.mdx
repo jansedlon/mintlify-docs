@@ -1,9 +1,8 @@
 ---
 title: "Effect architektura & Single-Writer (ADR-065)"
+sidebarTitle: "Effect vrstvy (ADR-065)"
 description: "Jak ve Flixy strukturujeme nové serverové domény, vrstvy, fasády a automatické architektonické testy."
 ---
-
-**Vlastník:** Core Engineering · **Stav:** Active · **Zdroj pravdy v repu:** `DECISIONS.md` (ADR-065), `docs/ai/effect-architecture-at-scale.md`
 
 <Info>
   **TL;DR:** Nový serverový kód píšeme **Effect-first** (`effect@4.1.4`) ve 3 plochých vrstvách: čistá doména (`flixy-domain`) → operace a tenké fasády (`flixy-core`) → tenké routy a worker runtime (`apps/web`, `apps/workers-processor`). Každá tabulka má právě jednoho zapisovatele (**single-writer**).

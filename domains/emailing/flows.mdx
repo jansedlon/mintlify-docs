@@ -1,9 +1,8 @@
 ---
 title: "Emailing V1 — Klíčové toky (Flows)"
+sidebarTitle: "Klíčové toky"
 description: "Sekvenční a datové toky: aktivace obchodu, rozesílka kampaně, SNS zpětná vazba, kliky a atribuce, GDPR výmaz."
 ---
-
-**Vlastník:** Emailing / Core Engineering · **Stav:** Active · **Související:** [Přehled & Datový model](/domains/emailing/overview), [Business pravidla](/domains/emailing/business-rules)
 
 Každý diagram ukazuje hranici synchronního HTTP requestu, asynchronní BullMQ fronty a databázových transakcí.
 
@@ -14,22 +13,19 @@ Neaktivní obchod má v `Emailing*` tabulkách **0 řádků**. Teprve po potvrze
 ```mermaid
 sequenceDiagram
   actor Creator as Tvůrce
-  participant Web as apps/web
-  participant Core as EmailingCreatorAudience
+  participant Web as Web / Audience
   participant PG as PostgreSQL
-  participant Queue as BullMQ (EmailingActivationBackfill)
+  participant Queue as Backfill Worker
 
-  Creator->>Web: Aktivovat Emailing (volba buyers / leads + prohlášení)
-  Web->>Core: activateEmailing(scope, input)
-  Core->>PG: assertEmailingActivation (ADR-068 emailing-enabled)
-  Core->>PG: TX: vytvoř EmailingStoreSettings (ACTIVATING)
-  Core->>Queue: enqueue EmailingActivationBackfillJob
-  Core-->>Web: status = ACTIVATING
+  Creator->>Web: Aktivovat Emailing (buyers / leads)
+  Web->>PG: assertEmailingActivation (emailing-enabled)
+  Web->>PG: TX: vytvoř Settings (ACTIVATING)
+  Web->>Queue: enqueue ActivationBackfill
+  Web-->>Creator: status = ACTIVATING
 
-  Queue->>PG: chunked backfill StoreCustomer -> EmailingContact
-  Queue->>PG: naplň EmailingContactPurchaseFact & CommerceRollup
-  Queue->>PG: recordEmailingSubscriberPeak (org MAX_GAUGE)
-  Queue->>PG: přepni EmailingStoreSettings -> ACTIVE
+  Queue->>PG: chunked backfill kontaktů + nákupních faktů
+  Queue->>PG: recordEmailingSubscriberPeak (MAX_GAUGE)
+  Queue->>PG: přepni Settings -> ACTIVE
 ```
 
 <Note>
@@ -42,25 +38,22 @@ Odesílání je rozdělené na **materializaci příjemců**, **dávkový lease*
 
 ```mermaid
 sequenceDiagram
-  participant Web as apps/web (SEND_NOW / SCHEDULE)
-  participant Sched as EmailingCampaignScheduler
-  participant Disp as EmailingCampaignDispatchBatch
+  participant Web as Web
+  participant Sched as Scheduler
+  participant Disp as Dispatch
   participant PG as PostgreSQL
-  participant Redis as Redis (Rate Limits)
-  participant SES as Marketing AWS SESv2
+  participant SES as Marketing SES
 
-  Web->>PG: checkCampaignAdmission + status = SCHEDULED
-  Web->>Sched: enqueue ihned (u SEND_NOW) / jinak 1min cron
-  Sched->>PG: TX: zmraz snapshot + materializuj příjemce + vytvoř batche
-  Sched->>PG: TX: reserveCampaignBatches (inFlightReserved) -> SENDING
-  Sched->>Disp: enqueue EmailingCampaignDispatchBatchJob
+  Web->>PG: checkAdmission -> SCHEDULED
+  Web->>Sched: enqueue (SEND_NOW ihned)
+  Sched->>PG: TX: snapshot + příjemci + rezervace -> SENDING
+  Sched->>Disp: enqueue DispatchBatch
 
-  loop Dokud existuje PENDING batch
-    Disp->>PG: claim batch (SELECT ... FOR UPDATE SKIP LOCKED)
-    Disp->>Redis: tryAcquireSendBudget (globální SPS + warm-up/h)
-    Disp->>PG: TX: admitEmailingSubchunk (posuň admittedThrough)
-    Disp->>SES: sendMarketingEmail (maxAttempts=1, 15s timeout)
-    Disp->>PG: TX: settleEmailingSubchunk (ACCEPTED / REJECT / UNKNOWN -> AMBIGUOUS)
+  loop PENDING batch (<= 200)
+    Disp->>PG: claim (SKIP LOCKED) + admit subchunk (<= 10)
+    Note over Disp: Redis rate-limit (globální SPS + warm-up/h)
+    Disp->>SES: sendMarketingEmail (maxAttempts=1)
+    Disp->>PG: TX: settle (ACCEPTED / REJECT / AMBIGUOUS)
   end
 
   Disp->>PG: finalizeCampaign -> SENT
@@ -94,24 +87,21 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   actor Buyer as Příjemce
-  participant Web as apps/web (GET /r/e/:token)
-  participant Redis as Redis Click Buffer
-  participant Flush as EmailingClickFlush (5s)
-  participant Checkout as Checkout settle.server.ts
-  participant Attr as commerce-attribution
+  participant Web as /r/e/:token
+  participant Redis as Click Buffer
+  participant Flush as ClickFlush (5s)
+  participant Attr as Checkout / Attribution
 
-  Buyer->>Web: Klik na odkaz v emailu
-  Web->>Web: ověř HMAC CLICK token + načti cíl ze snapshotu
-  Web->>Redis: push click event (eventId = clickId)
-  Web-->>Buyer: 302 redirect + 7d cookie flixy_ecmp_ref_<storeId> (nebo ?fcmp= pro embed)
+  Buyer->>Web: Klik na odkaz
+  Web->>Redis: push click (eventId)
+  Web-->>Buyer: 302 + 7d cookie (nebo ?fcmp=)
 
-  Flush->>Redis: LMOVE dávka (<= 1 000 kliků)
-  Flush->>Flush: TX: deduplikuj podle eventId -> EmailingCampaignClick + LinkStat + clickedAt
-  Flush->>Redis: ackClicks(batchId)
+  Flush->>Redis: LMOVE (<= 1 000)
+  Flush->>Flush: TX: deduplikuj -> Click + LinkStat + clickedAt
+  Flush->>Redis: ackClicks
 
-  Buyer->>Checkout: Dokončí objednávku do 7 dnů
-  Checkout->>Attr: 7d last-click arbitr (AutoDM vs. Emailing)
-  Attr->>Attr: TX: zapiš OrderAttribution + markRecipientBought (boughtAt + stat)
+  Buyer->>Attr: Objednávka do 7 dnů
+  Attr->>Attr: TX: 7d last-click arbitr -> OrderAttribution + boughtAt
 ```
 
 <Tip>
