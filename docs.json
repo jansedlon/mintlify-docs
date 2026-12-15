@@ -82,5 +82,6 @@
   },
   "icons": {
     "library": "lucide"
-  }
+  },
+  "version": 2
 }
