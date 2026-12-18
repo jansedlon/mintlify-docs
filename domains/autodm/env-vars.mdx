@@ -1,0 +1,75 @@
+---
+title: "Instagram AutoDM — Environment proměnné"
+sidebarTitle: "Env proměnné"
+description: "Reference všech proměnných prostředí a feature flagu pro Instagram AutoDM v apps/web i apps/workers-processor."
+---
+
+<Warning>
+  Všechny `META_INSTAGRAM_*` proměnné i `INTEGRATION_ENCRYPTION_KEY` musí být **shodné na `web` i `workers-processor`**. Pokud některá ze 4 povinných proměnných chybí, proces nastartuje zdravě, ale AutoDM workery se vypnou a webhooky vrátí `503`.
+</Warning>
+
+## 1. Povinné Meta credentials
+
+<ParamField path="META_INSTAGRAM_APP_ID" type="string" required>
+  Meta App ID z Meta App Dashboardu. Používá se v OAuth URL (`client_id`) a jako součást routing klíče `(metaAppId, igUserId)` na `InstagramAccount` a `InstagramWebhookEvent`.
+</ParamField>
+
+<ParamField path="META_INSTAGRAM_APP_SECRET" type="string" required>
+  Meta App Secret (`Config.Redacted`). Ověřuje HMAC-SHA256 podpis webhooků (`X-Hub-Signature-256`), `signed_request` pro Deauthorize / Data Deletion callbacky a výměnu OAuth `code` za SUAT token.
+</ParamField>
+
+<ParamField path="META_INSTAGRAM_LOGIN_CONFIG_ID" type="string" required>
+  ID konfigurace pro **Meta Business / Unified Login** (`config_id` v OAuth dialogu). Musí obsahovat oprávnění pro Instagram messaging, komentáře a čtení přiřazených IG účtů.
+</ParamField>
+
+<ParamField path="META_INSTAGRAM_WEBHOOK_VERIFY_TOKEN" type="string" required>
+  Sdílené tajemství (`Config.Redacted`) pro ověření Meta webhook challenge (`GET /api/webhooks/instagram?hub.mode=subscribe&hub.verify_token=...`) porovnávané constant-time (`timingSafeEqual`).
+</ParamField>
+
+## 2. Volitelné override a lokální tunel
+
+<ParamField path="META_INSTAGRAM_GRAPH_BASE_URL" type="url" default="https://graph.facebook.com">
+  Základní URL Meta Graph API. Výchozí produkční hodnota se mění jen ve speciálních testovacích prostředích.
+</ParamField>
+
+<ParamField path="META_INSTAGRAM_GRAPH_VERSION" type="string" default="v22.0">
+  Verze Meta Graph API používaná pro OAuth dialog i všechny Graph API requesty.
+</ParamField>
+
+<ParamField path="META_INSTAGRAM_REDIRECT_URI" type="url">
+  Explicitní OAuth callback URL. Pokud není nastavená, složí se automaticky jako `${platformOrigin}/api/integrations/instagram/callback`.
+  **Lokální vývoj:** nastav na veřejnou HTTPS URL tunelu (např. `https://ngrok.flixy.cz/api/integrations/instagram/callback`) — Meta odmítá `http://localhost` v OAuth callbacku i v `web_url` tlačítkách v DM.
+</ParamField>
+
+<ParamField path="META_INSTAGRAM_PLATFORM_ORIGIN" type="url">
+  Veřejný HTTPS origin pro `/r/dm/:token` odkazy posílané do DM. Výchozí je `DOMAIN_URL`; pokud `DOMAIN_URL` nezačíná na `https://` a je nastavená HTTPS `META_INSTAGRAM_REDIRECT_URI`, odvodí se origin automaticky z ní.
+</ParamField>
+
+## 3. Sdílené env a feature flag
+
+<Tabs>
+  <Tab title="Sdílené platformní env">
+    <ParamField path="INTEGRATION_ENCRYPTION_KEY" type="string" required>
+      Base64-kódovaný 32B klíč (ADR-060) pro šifrování `InstagramAccount.accessTokenCiphertext`. **Nikdy neztratit ani neměnit in-place** — jinak přestanou jít dešifrovat všechny připojené IG účty.
+    </ParamField>
+    <ParamField path="DOMAIN_URL" type="url" required>
+      Kanonický origin aplikace (`https://moje.flixy.cz` nebo `http://localhost:3050` lokálně). Používá se pro OAuth návrat ze subdomény/tunelu a jako výchozí `platformOrigin`.
+    </ParamField>
+    <ParamField path="LANDING_PAGE_URL" type="url" required>
+      Základ URL vrácený Meta Data Deletion callbackem (`${LANDING_PAGE_URL}/gdpr?instagram_deletion=<confirmationCode>`).
+    </ParamField>
+    <ParamField path="QUEUE_REDIS_URL / REDIS_URL" type="url" required>
+      Redis pro všech 5 BullMQ front, periodické crony a single-use OAuth `state` klíče (`TTL 15 min`, atomický `GETDEL`).
+    </ParamField>
+    <ParamField path="DATABASE_URL" type="url" required>
+      Hlavní PostgreSQL databáze s 19 `Instagram*` tabulkami a sdílenou `OrderAttribution` / `FunnelSessionAttribution`.
+    </ParamField>
+  </Tab>
+  <Tab title="Feature flag (rollout)">
+    <ParamField path="instagram-autodm" type="feature-flag (scope: STORE)" default="false">
+      Spravuje se v `/admin/feature-flags` (výchozí **OFF**, fail-closed).
+      - Zapíná creator UI (`/user/autodm*`) a kontextové zkratky z nabídek.
+      - **Nikdy neblokuje** `/r/dm/:token` redirecty ani Meta webhooky, takže dříve odeslané odkazy i rozběhlé konverzace fungují dál.
+    </ParamField>
+  </Tab>
+</Tabs>

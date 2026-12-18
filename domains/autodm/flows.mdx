@@ -1,0 +1,104 @@
+---
+title: "Instagram AutoDM — Klíčové toky"
+sidebarTitle: "Klíčové toky"
+description: "Diagramy a průběh hlavních toků: OAuth, 3fázový drain, vícekrokový V2 běh, crash recovery, COLLECT_EMAIL bridge a GDPR atribuce."
+---
+
+Každý tok odděluje rychlý synchronní HTTP request, asynchronní BullMQ fronty a externí Meta Graph API volání (vždy mimo DB transakci).
+
+## 1. OAuth připojení účtu
+
+```mermaid
+flowchart TD
+  Start["Tvůrce klikne Připojit<br/>(/user/autodm)"] --> State["Redis: uloží single-use state<br/>(storeId + userId · TTL 15 min)"]
+  State --> Meta["Meta Unified Login<br/>(dialog/oauth · config_id)"]
+  Meta --> Cb["Callback /api/integrations/instagram/callback<br/>Redis GETDEL ověří state a userId"]
+  Cb --> Exch["Graph API v22.0<br/>exchangeCode → debug_token → assigned accounts"]
+  Exch --> Sub["subscribeWebhooks<br/>(comments · messages · postbacks)"]
+  Sub --> Save["PG TX: šifrování SUAT (ADR-060)<br/>upsert InstagramAccount (generation++)"]
+```
+
+<Note>
+  Při lokálním vývoji přes HTTPS tunel (např. ngrok) a `DOMAIN_URL=http://localhost:3050` callback automaticky přesměruje požadavek se zachovaným `?code=&state=` na `DOMAIN_URL`, aby fungovala session cookie v `requireUserV2`.
+</Note>
+
+## 2. Webhook a 3fázový drain
+
+Webhook endpoint odpovídá do **100 ms**: ověří `X-Hub-Signature-256`, uloží dávku idempotentně (`ON CONFLICT DO NOTHING`) a nakopne throttled worker pro daný účet.
+
+```mermaid
+flowchart TD
+  Wh["POST /api/webhooks/instagram<br/>HMAC-SHA256 → 200 OK"] --> Db["InstagramWebhookEvent<br/>+ Payload (TTL 7 dní)"]
+  Db -->|"throttle 2s / accountId"| Drain["BullMQ: DrainAccount"]
+  Drain --> P0["Fáze 0 · bindNextPostArms<br/>mimo TX · 1× listRecentMedia"]
+  P0 --> P1["Fáze 1 · decidePendingEvents<br/>matching · state machine · MESSAGE_ECHO"]
+  P1 --> P2["Fáze 2 · sendQueuedMessages<br/>90s lease · rate limit · Meta POST"]
+  P2 -->|"odemčen public reply"| P2b["2. průchod sendQueuedMessages"]
+  P1 -.->|"nový COLLECT_EMAIL"| Lead["BullMQ: ExecuteLeadAction<br/>(apps/web)"]
+```
+
+- **`MESSAGE_ECHO` bez deadlocků:** Echo s naším `/r/dm/:token` se při příjmu jen uloží a rekonciliuje až v `decidePendingEvents` pod kanonickým pořadím zámků.
+- **Odolný `NEXT_POST`:** Při chybě `listRecentMedia` nebo zpoždění čerstvého příspěvku se odloží jen kandidátní komentáře (`occurredAt >= min(armedAt)`, max. 5 pokusů, `15s`–`5m`); ostatní pravidla běží normálně.
+- **Recovery bez nového webhooku:** Minutový `InstagramAutoDmLeaseSweep` sám znovu nakopne účty se splatnými odloženými eventy/zprávami i zaseknuté `PENDING` email captures (`> 60 s`).
+
+## 3. Vícekrokový tok a crash recovery
+
+```mermaid
+flowchart TD
+  Trig["Komentář / Story / DM<br/>(shoda klíčového slova)"] --> Gate["Krok 1: Postback / Follow prompt<br/>Run → WAITING_INPUT · Message → QUEUED"]
+  Gate --> Tap["Uživatel klikne postback<br/>otevře 24h okno + User Profile consent"]
+  Tap --> Check{"Kontrola sledování<br/>is_user_follow_business<br/>(mimo TX)"}
+  Check -->|"FOLLOWING"| Next["Další krok<br/>COLLECT_EMAIL nebo finální SEND_DM"]
+  Check -->|"NOT_FOLLOWING"| Rep["FOLLOW_REPROMPT<br/>(max 5 pokusů, pak TIMED_OUT)"]
+```
+
+### At-most-once ochrana při pádu workeru
+
+<Steps>
+  <Step title="Claim a audit před HTTP voláním">
+    `sendQueuedMessages` v krátké DB transakci nastaví `status = 'SENDING'`, vygeneruje `claimToken`, zamkne 90s lease, zkontroluje hodinový rate-limit bucket a zapíše `SendAttempt(STARTED)`.
+  </Step>
+  <Step title="Volání Meta API mimo transakci">
+    Po commitu zavolá Meta Graph API s timeoutem `15 s`.
+  </Step>
+  <Step title="Bezpečné zotavení bez duplicit">
+    Pokud odpověď zmizí nebo worker spadne **po** založení `SendAttempt`, minutový sweep přepne zprávu i attempt do **`UNKNOWN`** (nikdy slepý retry). Potvrdí ji až `MESSAGE_ECHO` nebo uživatelův postback. Pokud proces spadl *před* založením attemptu, zpráva se vrátí do `QUEUED`.
+  </Step>
+  <Step title="CAS ochrana proti double-sendu">
+    Každý návrat `SENDING → QUEUED` (`429`, `190`, `5xx`) vyžaduje `WHERE status = 'SENDING' AND claimToken = $claimToken`, takže už potvrzenou `SENT` zprávu nikdy znovu nezařadí.
+  </Step>
+</Steps>
+
+## 4. Sběr e-mailu přes Checkout
+
+Aby Checkout zůstal jediným zapisovatelem `StoreCustomer`, `Order` a `FulfilmentLedgerEntry`, probíhá vyřízení bezplatné nabídky přes cross-process bridge do `apps/web`:
+
+```mermaid
+flowchart TD
+  Dm["IG uživatel napíše e-mail v DM"] --> Outbox["workers-processor · PG TX<br/>Run(ACTIVE) + EmailCapture(PENDING)"]
+  Outbox --> Job["BullMQ: ExecuteLeadAction<br/>(dedupe podle runId)"]
+  Job --> Start["apps/web · startPurchase<br/>channel=autodm · attemptKey=autodm:&lt;runId&gt;"]
+  Start --> Order["Checkout vytvoří StoreCustomer,<br/>Order (0 Kč), Fulfilment & OrderAttribution"]
+  Order --> Rec["StoreInstagramAutoDm.recordLeadActionOutcome<br/>email=NULL · ContactCustomer · zařadí finální DM"]
+  Rec --> Drain["BullMQ: DrainAccount → odešle finální DM"]
+```
+
+- **Idempotence při pádu:** Pokud Checkout objednávku vyřídil dříve, ale proces spadl před `recordLeadActionOutcome`, další pokus vrátí `already_submitted(orderId)` a worker přesto dokončí `COMPLETED`.
+- **Retry vs. konec:** Opakují se jen přechodné chyby (`internal_error`, `attempt_in_progress`, `attempt_ended`; až 5 pokusů + sweep do 23 h). Smazaná nebo placená nabídka okamžitě ukončí běh jako `FAILED(OFFER_UNAVAILABLE)`.
+
+## 5. Redirect `/r/dm` a GDPR atribuce
+
+```mermaid
+flowchart TD
+  Click["Klik na tlačítko v DM<br/>GET /r/dm/:token"] --> Bot{"Bot / HEAD / prefetch?"}
+  Bot -->|"Ano"| RedirBot["302 na živý cíl<br/>(bez započtení kliku · bez cookie)"]
+  Bot -->|"Člověk"| Count["PG: clickCount++, firstClickedAt"] --> Redir["302 bez Set-Cookie<br/>Flixy cíl dostane ?fdm=&lt;token&gt; + UTM"]
+  Redir --> Mem["Storefront (browser)<br/>uloží token jen v JS paměti · vyčistí URL"]
+  Mem --> Consent{"marketingAllowed === true?"}
+  Consent -->|"Ne"| NoAttr["Žádná cookie · žádná atribuce"]
+  Consent -->|"Ano"| Cookie["Cookie flixy_autodm_ref_&lt;storeId&gt; (7 dní)<br/>→ post-commit OrderAttribution & FunnelSession"]
+```
+
+<Note>
+  Pro externí `CUSTOM_URL` redirect **nikdy** nepřidává `?fdm=` ani UTM parametry — započítá pouze klik na `InstagramAutoDmRun` a přesměruje na zadanou HTTPS URL.
+</Note>

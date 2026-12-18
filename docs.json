@@ -30,6 +30,14 @@
             ]
           },
           {
+            "group": "Instagram AutoDM",
+            "pages": [
+              "domains/autodm/overview",
+              "domains/autodm/flows",
+              "domains/autodm/business-rules"
+            ]
+          },
+          {
             "group": "Architektura & Platforma",
             "pages": [
               "architecture/effect-layering"
@@ -52,6 +60,14 @@
               "domains/emailing/env-vars",
               "domains/emailing/deployment",
               "runbooks/emailing-incidents"
+            ]
+          },
+          {
+            "group": "Instagram AutoDM",
+            "pages": [
+              "domains/autodm/env-vars",
+              "domains/autodm/deployment",
+              "runbooks/autodm-incidents"
             ]
           }
         ]

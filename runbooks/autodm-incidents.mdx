@@ -1,0 +1,136 @@
+---
+title: "Instagram AutoDM — Incident Runbook"
+sidebarTitle: "Incident Runbook"
+description: "Rychlé zásahy pro 3 hodiny ráno: pozastavení, RECONNECT_REQUIRED, UNKNOWN zprávy, zaseknutý COLLECT_EMAIL, NEXT_POST a Meta webhook chyby."
+---
+
+<Warning>
+  **Pravidlo č. 1 při každém incidentu:**
+  1. **Nikdy neměň ani nemaž `INTEGRATION_ENCRYPTION_KEY`** — znečitelnil bys přístupové tokeny všech připojených IG účtů (i ostatních tvůrčích integrací).
+  2. **Nikdy neblokuj `/r/dm/:token`** — dříve odeslané odkazy musí dál fungovat. Vypnutí flagu `instagram-autodm` schová jen creator UI, nikoliv redirecty ani webhooky.
+</Warning>
+
+## 1. Nouzové zastavení provozu
+
+AutoDM nemá samostatný boolean kill-switch env var. Zvol zásah podle rozsahu:
+
+<Tabs>
+  <Tab title="1 automatizace">
+    Přepni automatizaci do **`PAUSED`** (zastaví nové spouštění, rozběhlé běhy nechá doběhnout), nebo ji **smaž** (okamžitě zruší i všechny `WAITING_INPUT` běhy).
+  </Tab>
+  <Tab title="1 obchod / IG účet">
+    **Odpoj účet** (`disconnectAccount`) — okamžitě smaže token, pozastaví všechny `ACTIVE` automatizace účtu a zruší běžící běhy. Samotné vypnutí flagu `instagram-autodm` schová jen UI.
+  </Tab>
+  <Tab title="Globální výpadek / smyčka">
+    Odeber libovolnou ze 4 povinných `META_INSTAGRAM_*` proměnných na **`workers-processor`** a restartuj. Workery i crony se čistě vypnou; `web` může dál ukládat webhooky do DB a po návratu je `drainAccount` zpracuje v rámci Meta okna (`24h` / `7d`).
+  </Tab>
+</Tabs>
+
+## 2. Diagnostika podle příznaku
+
+<AccordionGroup>
+  <Accordion title="Účet spadl do stavu RECONNECT_REQUIRED">
+    **Příčina:** Meta vrátila chybu tokenu/oprávnění (např. kód `190` — revokovaný token, změna hesla, odebraný přístup v Business Manageru).
+
+    ```sql
+    SELECT id, "storeId", username, status, "needsReconnectSince", "tokenExpiresAt"
+    FROM "InstagramAccount"
+    WHERE status = 'RECONNECT_REQUIRED'
+    ORDER BY "needsReconnectSince" DESC;
+    ```
+
+    - Zprávy účtu se odkládají po 5 minutách až do vypršení Meta okna (`expiresAt`).
+    - **Řešení:** Tvůrce musí v `/user/autodm` kliknout na **Znovu připojit Instagram** — projde OAuth flow a stav se vrátí na `CONNECTED`.
+  </Accordion>
+
+  <Accordion title="Zprávy jsou ve stavu UNKNOWN nebo visí v SENDING">
+    **Příčina:** `UNKNOWN` je záměrná at-most-once ochrana — Meta HTTP POST ztratil spojení nebo timeoutoval (15 s) po zapsání `SendAttempt(STARTED)`, nebo vypršel 90s lease (`LEASE_EXPIRED_AFTER_ATTEMPT`).
+
+    ```sql
+    SELECT id, "runId", kind, status, attempts, "leaseExpiresAt", "lastErrorCode", "lastErrorDetail"
+    FROM "InstagramAutoDmMessage"
+    WHERE status IN ('SENDING', 'UNKNOWN', 'FAILED')
+      AND "updatedAt" > now() - interval '24 hours'
+    ORDER BY "updatedAt" DESC
+    LIMIT 50;
+    ```
+
+    - **Nikdy ručně nepřepisuj `UNKNOWN` zpět na `QUEUED`** — Meta nededuplikuje opakované Private Replies v 24h okně.
+    - Pokud `SENDING` zprávy mají `leaseExpiresAt < now() - interval '2 minutes'`, ověř, zda běží minutový cron `InstagramAutoDmLeaseSweep`.
+    - Pro tiket na Meta podporu zkopíruj `fbtrace_id=...` z `lastErrorDetail`.
+  </Accordion>
+
+  <Accordion title="COLLECT_EMAIL visí v PENDING nebo končí OFFER_UNAVAILABLE / ACTION_TIMEOUT">
+    **Příčina:** Neběží bridge worker `InstagramAutoDmExecuteLeadAction` v `apps/web`, nebo nabídka přestala splňovat podmínky způsobilosti.
+
+    ```sql
+    SELECT "runId", "storeId", "actionStatus", attempts, "lastErrorCode", "capturedAt", "completedAt"
+    FROM "InstagramAutoDmEmailCapture"
+    WHERE "actionStatus" = 'PENDING'
+       OR ("actionStatus" = 'FAILED' AND "updatedAt" > now() - interval '24 hours')
+    ORDER BY "capturedAt" DESC
+    LIMIT 50;
+    ```
+
+    - **Zaseknuté `PENDING` (`> 60 s`):** ověř v logách `apps/web` hlášku `Instagram AutoDM lead action worker started` a dostupnost Redisu. Minutový sweep je sám re-enqueuuje až do 23h timeoutu (`ACTION_TIMEOUT`).
+    - **`OFFER_UNAVAILABLE`:** ověř, že nabídka je `ACTIVE`, `ONE_TIME`, efektivně za `0`, bez povinných `OfferQuestion` a bez `MEETING_BOOKING`/`WEBINAR_REGISTRATION`.
+  </Accordion>
+
+  <Accordion title="NEXT_POST se nenavázal na nový příspěvek">
+    **Příčina:** Příspěvek byl publikovaný *před* `armedAt`, neměl typ `FEED`/`REELS`, nebo selhalo `listRecentMedia` u Meta API (vyčerpalo 5 odkladů).
+
+    ```sql
+    SELECT a.id, a.name, a.status, arm."armedAt", arm."boundMediaId", arm."boundAt"
+    FROM "InstagramAutoDmNextPostArm" arm
+    JOIN "InstagramAutoDmAutomation" a ON a.id = arm."automationId"
+    WHERE arm."boundMediaId" IS NULL
+    ORDER BY arm."armedAt" DESC;
+    ```
+
+    ```sql
+    SELECT id, "eventType", "occurredAt", attempts, "nextAttemptAt", outcome, "processedAt"
+    FROM "InstagramWebhookEvent"
+    WHERE "routedAccountId" = '<accountId>'
+      AND "eventType" = 'COMMENT'
+      AND "createdAt" > now() - interval '6 hours'
+    ORDER BY "createdAt" DESC
+    LIMIT 30;
+    ```
+
+    - `NEXT_POST` nemá žádný background polling — navazuje se reaktivně až při prvním komentáři s `occurredAt >= armedAt`.
+  </Accordion>
+
+  <Accordion title="Meta webhooky nechodí nebo vrací HTTP 403 / 503">
+    - **HTTP `503`:** chybí některá ze 4 povinných `META_INSTAGRAM_*` proměnných na `apps/web`.
+    - **HTTP `403`:** nesedí `X-Hub-Signature-256` vůči `META_INSTAGRAM_APP_SECRET`, `hub.verify_token` vůči `META_INSTAGRAM_WEBHOOK_VERIFY_TOKEN`, nebo `signed_request`.
+    - **HTTP `200`, ale `outcome = 'ACCOUNT_NOT_FOUND'`:** v DB chybí aktivní `InstagramAccount` pro `(metaAppId, igUserId)` — ověř shodu `META_INSTAGRAM_APP_ID`.
+    - **Chybí eventy jen u jednoho účtu:** ověř `webhooksSubscribedAt` na `InstagramAccount` a nech tvůrce účet znovu připojit v `/user/autodm`.
+  </Accordion>
+
+  <Accordion title="Zpoždění doručování nebo Meta 429 rate limit">
+    AutoDM hlídá vlastní hodinové buckety (`750 / 200 / 200`) a reaguje na Meta rate-limit kódy (`HTTP 429` a kódy `4`, `17`, `32`, `613`) podle `Retry-After` (`60 s`–`3 600 s`).
+
+    ```sql
+    SELECT "instagramAccountId", kind, "windowStart", count
+    FROM "InstagramRateLimitBucket"
+    WHERE "windowStart" > now() - interval '2 hours'
+    ORDER BY "windowStart" DESC, count DESC;
+    ```
+
+    ```sql
+    SELECT "instagramAccountId", status, count(*)
+    FROM "InstagramAutoDmMessage"
+    WHERE status IN ('QUEUED', 'SENDING')
+    GROUP BY "instagramAccountId", status;
+    ```
+
+    - Odložené zprávy každou minutu automaticky vyzvedává `InstagramAutoDmLeaseSweep`.
+  </Accordion>
+</AccordionGroup>
+
+## 3. Rollback a rotace tajemství
+
+- **Rollback aplikace:** Migrace `0027`–`0033` jsou aditivní — při rollbacku na Renderu **ponech DB schéma i indexy na místě**.
+- **`META_INSTAGRAM_WEBHOOK_VERIFY_TOKEN`:** změň na Renderu (`web` + `workers-processor`), restartuj a aktualizuj Verify Token v Meta Dashboardu (ověřuje se jen při re-verifikaci subscription).
+- **`META_INSTAGRAM_APP_SECRET`:** krátké okno `403` na `X-Hub-Signature-256` během přepnutí — měň v okně nízkého provozu (Meta neúspěšné webhooky opakuje).
+- **`INTEGRATION_ENCRYPTION_KEY`:** single-key cipher (`createSingleKeyCipher`) — **nerotuj in-place** bez přemigrování `InstagramAccount.accessTokenCiphertext` a ostatních tvůrčích integrací.

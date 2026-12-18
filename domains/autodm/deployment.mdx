@@ -1,0 +1,91 @@
+---
+title: "Instagram AutoDM — Deployment & lokální vývoj"
+sidebarTitle: "Deployment & Lokální vývoj"
+description: "Nastavení Meta App, produkční nasazení na Renderu, přehled 5 BullMQ front a 3 cronů, lokální vývoj přes HTTPS tunel a scoped testy."
+---
+
+<Info>
+  Worker modul `StoreInstagramAutoDmWorkerLive` je v `apps/workers-processor/src/runtime.ts` registrovaný jako **`optional(...)`** — bez `META_INSTAGRAM_*` proměnných se čistě vypne, odstraní své crony a neshodí start procesu.
+</Info>
+
+## 1. Produkční nasazení
+
+<Steps>
+  <Step title="Meta App Dashboard (Graph API v22.0)">
+    V Meta App Dashboardu nastav:
+    - **Unified Login:** konfiguraci (`META_INSTAGRAM_LOGIN_CONFIG_ID`) s oprávněními pro IG messaging, komentáře a čtení přiřazených IG účtů.
+    - **OAuth Redirect URI:** `https://moje.flixy.cz/api/integrations/instagram/callback`
+    - **Webhooks (`instagram`):** callback `https://moje.flixy.cz/api/webhooks/instagram`, stejný Verify Token jako `META_INSTAGRAM_WEBHOOK_VERIFY_TOKEN`, pole `comments`, `messages`, `messaging_postbacks`.
+    - **Compliance callbacky:**
+      - Deauthorize: `https://moje.flixy.cz/api/webhooks/instagram/deauthorize`
+      - Data Deletion: `https://moje.flixy.cz/api/webhooks/instagram/data-deletion`
+  </Step>
+
+  <Step title="Env proměnné na Renderu (web + workers-processor)">
+    Nastav **shodně na obou službách** (reference v [Env proměnné](/domains/autodm/env-vars)):
+    - `META_INSTAGRAM_APP_ID`, `META_INSTAGRAM_APP_SECRET`
+    - `META_INSTAGRAM_LOGIN_CONFIG_ID`, `META_INSTAGRAM_WEBHOOK_VERIFY_TOKEN`
+    - Ověř shodu `INTEGRATION_ENCRYPTION_KEY`, `DOMAIN_URL`, `QUEUE_REDIS_URL` a `DATABASE_URL` (na `web` i `LANDING_PAGE_URL`).
+  </Step>
+
+  <Step title="Migrace a deploy služeb">
+    - Aditivní migrace `0027`–`0033` aplikuje Render Pre-Deploy automaticky.
+    - `workers-processor` zaregistruje 4 fronty a 3 crony (`StoreInstagramAutoDmWorkerLive`).
+    - `web` v `entry.server.tsx` spustí 5. worker `InstagramAutoDmExecuteLeadAction`.
+  </Step>
+
+  <Step title="Ověření po deployi">
+    1. V Meta Dashboardu klikni **Verify and Save** na webhook URL → HTTP `200`.
+    2. V logách ověř, že `workers-processor` nezalogoval `Instagram AutoDM worker off`, a `web` zalogoval `Instagram AutoDM lead action worker started`.
+    3. V `/admin/feature-flags` zapni `instagram-autodm` pro pilotní `storeId`.
+  </Step>
+
+  <Step title="Pilotní E2E test">
+    - Připoj testovací IG Professional účet v `/user/autodm` → stav `CONNECTED`.
+    - Otestuj 1krokový `COMMENT` s `BUTTON`/`GENERIC` kartou + veřejnou odpovědí.
+    - Otestuj `/r/dm/:token` (`302` bez `Set-Cookie`, `?fdm=` na Flixy URL, `OrderAttribution`).
+    - Otestuj V2 `FOLLOW_GATE → COLLECT_EMAIL → SEND_DM` s free nabídkou → ověř `Order` (0 Kč), `EmailCapture.email = NULL` a IG kartu v detailu Publikům.
+  </Step>
+</Steps>
+
+## 2. BullMQ fronty a crony
+
+<Tabs>
+  <Tab title="workers-processor (4 fronty · 3 crony)">
+    - **`InstagramAutoDmDrainAccount`** — concurrency `5`, throttle `2s / accountId`, timeout `120s`. Spouští `bindNextPostArms → decidePendingEvents → sendQueuedMessages` (+ 2. průchod po odemčení public reply).
+    - **`InstagramAutoDmLeaseSweep`** — cron **každou 1 minutu**, global concurrency `1`, timeout `50s`. Obnovuje expirované 90s `SENDING` leasy (`UNKNOWN` / `QUEUED`), expiruje zprávy a runy, re-enqueuuje splatné účty a `PENDING` captures (`> 60s`, timeout `23h`).
+    - **`InstagramAutoDmTokenRefresh`** — cron **každých 24 hodin**, global concurrency `1`, timeout `120s`. Obnovuje tokeny s konečnou expirací (`< 10 dní`) a expirující CDN avatar URL (`oe` param).
+    - **`InstagramAutoDmGdprCleanup`** — cron **každou 1 hodinu**, global concurrency `1`, timeout `60s`. Maže `InstagramWebhookPayload` (`> 7 dní`) a zpracované `InstagramWebhookEvent` (`> 30 dní`).
+  </Tab>
+  <Tab title="apps/web (1 fronta)">
+    - **`InstagramAutoDmExecuteLeadAction`** — concurrency `5`, simple dedupe `runId`, `attempts: 5`, timeout `60s`. Spouští se v `apps/web/app/entry.server.tsx` jako cross-process bridge do `startPurchase({ channel: { kind: "autodm" } })` a vrací výsledek přes `recordLeadActionOutcome`.
+  </Tab>
+</Tabs>
+
+## 3. Lokální vývoj a testy
+
+### Živý Meta webhook lokálně (volitelné)
+
+1. Zpřístupni lokální `apps/web` (`http://localhost:3050`) přes HTTPS tunel (ngrok / Cloudflare Tunnel).
+2. Nastav `META_INSTAGRAM_REDIRECT_URI=https://<tvuj-tunel>/api/integrations/instagram/callback` a zbývající 4 `META_INSTAGRAM_*` proměnné.
+3. `StoreInstagramConfig` z ní automaticky odvodí HTTPS `platformOrigin` (Meta vyžaduje HTTPS pro `web_url` tlačítka) a callback tě s `?code=&state=` přesměruje zpět na `DOMAIN_URL`.
+4. V `/admin/feature-flags` povol `instagram-autodm` pro lokální `storeId`.
+
+### Scoped testy (bez Meta credentials)
+
+Integrace používá paměťový port `InstagramApiMemory` a pokrývá celou pipeline i Checkout bridge proti testovacímu PostgreSQL:
+
+```bash
+# Domain unit testy (matching, state machine, email extractor, validace)
+pnpm vitest run packages/flixy-domain/src/store-instagram-autodm/
+
+# Core unit & PG integration testy (OAuth, CRUD, pipeline, atribuce, analytika)
+pnpm vitest run packages/flixy-core/src/store-instagram-autodm/
+
+# Checkout bridge integration test (apps/web)
+pnpm vitest run apps/web/app/utils/queues/instagram-autodm-lead-action.integration.test.ts
+
+# Scoped typecheck
+pnpm --filter @flixydev/flixy-domain typecheck
+pnpm --filter @flixydev/flixy-core typecheck
+```

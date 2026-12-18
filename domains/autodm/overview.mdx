@@ -1,0 +1,135 @@
+---
+title: "Instagram AutoDM — Přehled & Datový model"
+sidebarTitle: "Přehled & Datový model"
+description: "Architektura Instagram AutoDM (ADR-067): vrstvy, datový model, klíčové invarianty a kde začít číst kód."
+---
+
+<Info>
+  **TL;DR:** Instagram AutoDM automaticky reaguje na komentáře, odpovědi na Stories a DM zprávy přes **Meta Graph API v22.0**. Podporuje 1–4krokové lineární toky až po sběr e-mailu v DM a nativní doručení bezplatné nabídky přes Flixy Checkout včetně 7denní GDPR atribuce.
+</Info>
+
+## Hranice systému
+
+<Tabs>
+  <Tab title="Co AutoDM vlastní">
+    - **Propojení účtu:** Meta Business / Unified Login OAuth (1 aktivní IG Professional účet na obchod), šifrování tokenu (ADR-060) a denní refresh tokenů i avatarů.
+    - **Pravidla & `NEXT_POST`:** spouštěče `COMMENT`, `STORY_REPLY`, `DIRECT_MESSAGE`, neměnné revize, runtime armování příštího příspěvku a CZ/SK keyword matching.
+    - **Vícekrokové V2 toky:** `Postback Gate → Follow Gate → Collect Email → Send DM` (tlačítko, Rich Card, prostý text) + rotované veřejné odpovědi na komentář.
+    - **Spolehlivé doručení:** at-most-once odesílání s 90s leasem, `MESSAGE_ECHO` rekonciliací, hodinovými rate-limit buckety a GDPR retencí webhooků.
+    - **Atribuce & Publikům:** redirect `/r/dm/:token` bez cookies, 7denní GDPR atribuce, propojení IG profilu se `StoreCustomer`, krokový funnel a 7denní diagnostika.
+  </Tab>
+  <Tab title="Co řeší jinde / mimo rozsah">
+    - **Vyřízení nabídky & zákazník (`COLLECT_EMAIL`):** AutoDM **nikdy** nezapisuje přímo do `StoreCustomer`, `Order` ani `FulfilmentLedgerEntry` — vše odbavuje Checkout kernel (`startPurchase`).
+    - **Samostatný mailing sync bez nabídky:** záměrně neexistuje; Ecomail, MailerLite i SmartEmailing se spouštějí přes bezplatnou Flixy nabídku v Checkoutu.
+    - **Billing metering & multi-account (`1:M`):** DB schéma `1:M` podporuje, ale v produktu platí 1 aktivní IG účet na obchod a přístup řídí feature flag `instagram-autodm`.
+    - **Ostatní Meta kanály:** IG Live, IG Ads a Facebook Pages nejsou podporované.
+  </Tab>
+</Tabs>
+
+## Architektura
+
+Oblast `store-instagram-autodm` dodržuje [ADR-065](/architecture/effect-layering) s jedinou službou `StoreInstagramAutoDm` (`R = never`):
+
+```mermaid
+flowchart TD
+  Web["apps/web<br/>UI · OAuth · Webhooks · /r/dm"] --> Service["StoreInstagramAutoDm<br/>(flixy-core · single writer)"]
+  Workers["apps/workers-processor<br/>4 fronty · 3 crony"] --> Service
+  Workers -.->|"COLLECT_EMAIL<br/>BullMQ bridge"| LeadW["apps/web Lead Worker"]
+  LeadW --> Checkout["Checkout kernel<br/>startPurchase(autodm)"]
+  LeadW --> Service
+  Service --> Domain["flixy-domain<br/>0 IO · state machine · matching"]
+  Service --> Meta["Meta Graph API v22.0"]
+```
+
+<AccordionGroup>
+  <Accordion title="5 klíčových architektonických invariantů" defaultOpen>
+    - **Single-Writer:** Všech 19 `Instagram*` tabulek zapisuje výhradně `StoreInstagramAutoDm`. Bridge worker v `apps/web` vrací výsledek Checkoutu jen přes `recordLeadActionOutcome`.
+    - **Kanonické pořadí zámků:** `InstagramAccount` → `Run` → `EmailCapture` → `Message` → `SendAttempt` → `RateLimitBucket` (eliminuje deadlocky).
+    - **Neměnné revize + oddělený `NEXT_POST` arm:** Každé uložení vytvoří novou revizi; runtime vazba na příští příspěvek žije samostatně v `InstagramAutoDmNextPostArm`.
+    - **At-most-once odesílání:** Meta nededuplikuje opakované Private Replies v 24h okně — při HTTP timeoutu nebo pádu jde zpráva do `UNKNOWN`, nikdy na slepý retry.
+    - **Žádné HTTP v DB transakci:** `bindNextPostArms` i `is_user_follow_business` se volají mimo transakci před zápisem stavu.
+  </Accordion>
+</AccordionGroup>
+
+## Datový model
+
+Celkem **19 tabulek `Instagram*`** + **2 sdílené atribuční tabulky** (aditivní migrace `0027`–`0033`).
+
+<Tabs>
+  <Tab title="Účet & konfigurace">
+    ```mermaid
+    flowchart TD
+      Store["Store"] --> Acc["InstagramAccount<br/>1 aktivní / obchod"]
+      Acc --> Auto["Automation"]
+      Auto --> Rev["AutomationRevision<br/>neměnná konfigurace"]
+      Auto -.-> Arm["NextPostArm<br/>runtime NEXT_POST"]
+      Rev --> Medias["AutomationMedia<br/>SPECIFIC_POSTS"]
+      Rev --> Steps["Step (1..4 kroky)"]
+      Steps --> Dest["StepDestination<br/>max 1 link / revize"]
+      Steps --> CapCfg["StepEmailCapture<br/>free offer + GDPR"]
+    ```
+  </Tab>
+  <Tab title="Runtime běh & zprávy">
+    ```mermaid
+    flowchart TD
+      Wh["WebhookEvent<br/>dedupe 30 dní"] --> WhP["WebhookPayload<br/>PII · TTL 7 dní"]
+      Acc["InstagramAccount"] --> Run["AutoDmRun<br/>stavový automat"]
+      Acc --> Contact["InstagramContact<br/>IGSID"]
+      Contact -.-> Link["ContactCustomer<br/>jen z DM email capture"]
+      Run --> EmailCap["EmailCapture<br/>PENDING outbox → Checkout"]
+      Run --> Msg["AutoDmMessage<br/>fronta DM & reply"]
+      Msg --> Att["SendAttempt<br/>at-most-once audit"]
+    ```
+  </Tab>
+  <Tab title="Pomocné & atribuční tabulky">
+    - **`InstagramAutoDmCommentDedupe`** — max. 1 běh na `(automationId, commentId)` při opakovaných webhoocích.
+    - **`InstagramAutoDmCooldown`** — 24h anti-spam cooldown na `(automationId, contactId)` pro Story a DM.
+    - **`InstagramRateLimitBucket`** — hodinové čítače per účet (`PRIVATE_REPLY`, `IGSID_DM`, `PUBLIC_REPLY`).
+    - **`OrderAttribution`** — kanálově generická atribuce objednávek (`channel = 'INSTAGRAM_AUTODM'`, `sourceRef = runId`).
+    - **`FunnelSessionAttribution`** — přenos 7denní atribuce napříč kroky funnelu (upselly / downsells).
+  </Tab>
+</Tabs>
+
+## Kde začít číst kód
+
+<Tip>
+  Nejrychlejší pochopení celého flow end-to-end dávají dva integrační testy: `process-pipeline.integration.test.ts` (pipeline) a `instagram-autodm-lead-action.integration.test.ts` (Checkout bridge).
+</Tip>
+
+<Tabs>
+  <Tab title="Domain & Core">
+    **`packages/flixy-domain/src/store-instagram-autodm/`**
+    - `run-state-machine.ts` — čistý V2 stavový automat běhu
+    - `revision-config.ts`, `constants.ts` — gramatika kroků a limity znaků
+    - `matching.ts` — CZ/SK matching, 4-tier priority, `NEXT_POST` výběr
+    - `email-extractor.ts` — extrakce e-mailu z DM textu + cancel slova
+
+    **`packages/flixy-core/src/store-instagram-autodm/`**
+    - `store-instagram-autodm.ts` — veřejná fasáda `StoreInstagramAutoDm` (`R = never`)
+    - `config.ts` — konfigurace `META_INSTAGRAM_*`
+    - `infrastructure/instagram-api-http.ts` — Graph API klient a klasifikace chyb
+    - `infrastructure/webhook-parser.ts` — HMAC ověření a parsování Meta payloadů
+    - `use-cases/process-pipeline.ts` — `bind`, `decide`, `send`, `sweep`, `cleanup`
+    - `use-cases/automations.ts` — CRUD + kontrola způsobilosti free nabídky
+    - `use-cases/analytics.ts` — analytika, funnel, 7d diagnostika & profil pro Publikům
+  </Tab>
+  <Tab title="Web & Checkout">
+    **`apps/web/app/`**
+    - `routes/api+/webhooks+/instagram*.ts` — příjem webhooků, Deauthorize, Data Deletion
+    - `routes/api+/integrations+/instagram.callback.ts` — Meta Unified Login OAuth callback
+    - `pages/autodm/redirect.ts` — veřejný redirect `/r/dm/:token` bez cookies
+    - `features/autodm/autodm-attribution.{client,server}.ts` — 7denní GDPR atribuce v Checkoutu
+    - `features/autodm/autodm-feature-flag.server.ts` — per-store gate `instagram-autodm`
+    - `pages/user/autodm/` a `routes/user+/autodm+/` — creator UI (Nova + Legacy)
+    - `utils/queues/instagram-autodm-lead-action.server.ts` — BullMQ bridge do `startPurchase`
+  </Tab>
+  <Tab title="Workery & Testy">
+    **`apps/workers-processor/src/store-instagram-autodm/`**
+    - `jobs.ts` — 4 BullMQ handlery a 3 periodické plány (`1m`, `1h`, `24h`)
+    - `live.ts` — podmíněný start (`optional(...)` v `apps/workers-processor/src/runtime.ts`)
+
+    **Klíčové end-to-end testy**
+    - `packages/flixy-core/src/store-instagram-autodm/use-cases/process-pipeline.integration.test.ts`
+    - `apps/web/app/utils/queues/instagram-autodm-lead-action.integration.test.ts`
+  </Tab>
+</Tabs>

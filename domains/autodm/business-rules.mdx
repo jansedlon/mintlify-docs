@@ -1,0 +1,116 @@
+---
+title: "Instagram AutoDM — Business pravidla"
+sidebarTitle: "Business pravidla"
+description: "CZ/SK matching, priority překryvů, NEXT_POST, gramatika kroků, stavový automat, způsobilost free nabídek, rate limity a GDPR."
+---
+
+## 1. Matching, priority a `NEXT_POST`
+
+<Tabs>
+  <Tab title="CZ/SK matching">
+    - **Bez diakritiky a case-insensitive:** NFD normalizace + odstranění diakritiky + lowercase (`"Můžu prosím KÚRZ?"` sedí na `"kurz"`).
+    - **Whole-word matching:** porovnává celá slova nebo souvislé fráze — `"kurz"` **nesedí** na `"konkurz"`.
+    - **Ignorování `@mentions`:** označení typu `@kurz_kamarad` se před tokenizací odstraní.
+    - **Emoji klíčová slova:** např. `"🔥"` nebo `"❤️"` se porovnávají po odstranění variation selectoru (`\uFE0F`).
+    - **Limity:** max. `25` klíčových slov na automatizaci, každé `1..80` znaků.
+  </Tab>
+  <Tab title="4-tier priority">
+    Pro jeden event vyhraje **nejvýše jedna** automatizace podle `(tier ASC, priority ASC, automationId ASC)` (výchozí `priority = 100`):
+
+    | Tier | `COMMENT` | `STORY_REPLY` / `DIRECT_MESSAGE` |
+    | --- | --- | --- |
+    | **1** | Konkrétní příspěvek (`SPECIFIC_POSTS` / navázaný `NEXT_POST`) + `KEYWORDS` | `KEYWORDS` |
+    | **2** | Konkrétní příspěvek + `ANY` | `ANY` |
+    | **3** | Všechny příspěvky (`ALL_POSTS`) + `KEYWORDS` | — |
+    | **4** | Všechny příspěvky (`ALL_POSTS`) + `ANY` | — |
+  </Tab>
+  <Tab title="NEXT_POST pravidla">
+    - **Výběr příspěvku:** nejdříve publikovaný `FEED` nebo `REELS` s `timestamp >= date_trunc('second', armedAt)` (tie-break číselným `mediaId ASC`).
+    - **Úprava `NEXT_POST → NEXT_POST`:** zachová stávající arm i navázaný příspěvek.
+    - **Přepnutí z jiného scopu:** resetuje arm (`armedAt = now, boundMediaId = null`).
+    - **Reaktivace po pauze:** nenavázaný arm resetuje `armedAt = now` (zpětně nenaváže příspěvky z doby pauzy).
+    - **Starší příspěvky:** nenavázaný `NEXT_POST` nikdy neblokuje `ALL_POSTS` pravidla na starších postech.
+  </Tab>
+</Tabs>
+
+## 2. Gramatika kroků a limity zpráv
+
+- **Složení revize:** `1..4` souvislé kroky v kanonickém pořadí **`SEND_POSTBACK_GATE? → FOLLOW_GATE? → COLLECT_EMAIL? → SEND_DM`** (každý typ max. 1×, konec vždy `SEND_DM`, max. 1 link krok na revizi).
+- **`FOLLOW_GATE` samostatně na `COMMENT`:** nevyžaduje předchozí `SEND_POSTBACK_GATE` — pošle úvodní Private Reply s postback tlačítkem; až klik otevře 24h okno + User Profile consent pro `is_user_follow_business`. Na `STORY_REPLY` a `DIRECT_MESSAGE` je consent už otevřený, takže sledujícím se prompt úplně přeskočí.
+
+| Prvek | Limit | Poznámka |
+| --- | --- | --- |
+| `BUTTON` text | `1..640` znaků | 1 tlačítko (`web_url` nebo `postback`) |
+| Popisek tlačítka | `1..20` znaků | Povinný u `BUTTON`, `GENERIC` a gatů |
+| `GENERIC` karta | Titulek `1..80` · podtitulek max. `80` | Volitelný `https://` obrázek (1.91:1) |
+| `PLAIN_TEXT` | `1..1 000` znaků | U `COLLECT_EMAIL` včetně `consentText` (max. `500`) |
+| Veřejná odpověď | `1..5` variant · max. `300` znaků | Jen u `COMMENT`; odemkne se po Private Reply |
+| `CUSTOM_URL` | Max. `2 048` znaků | Pouze `https://`, zákaz `user:pass@` |
+
+## 3. Stavový automat běhu
+
+<Tabs>
+  <Tab title="Stavy běhu">
+    | Stav | Význam |
+    | --- | --- |
+    | `ACTIVE` | Čeká na odeslání finální DM nebo vyřízení `COLLECT_EMAIL` v Checkoutu |
+    | `WAITING_INPUT` | Čeká na `POSTBACK` nebo `EMAIL_TEXT` do `waitingUntil` (už od zařazení promptu do `QUEUED`) |
+    | `COMPLETED` | Finální `SEND_DM` odeslána / potvrzena |
+    | `FAILED` | Terminální chyba (`PROMPT_UNDELIVERED`, `OFFER_UNAVAILABLE`, `ACTION_TIMEOUT`) |
+    | `SKIPPED` | Přeskočeno (neplatný/nenavázaný stav) |
+    | `TIMED_OUT` | Vypršelo okno nebo pokusy (`INPUT_ATTEMPTS_EXHAUSTED`) |
+    | `CANCELLED` | Zrušeno uživatelem, `SUPERSEDED`, `AUTOMATION_DELETED` nebo `ACCOUNT_DISCONNECTED` |
+  </Tab>
+  <Tab title="Okna & pokusy">
+    - **1. krok po `COMMENT`:** `comment.occurredAt + 7 dní`.
+    - **Kroky `2..N` a re-prompty:** `triggeringInboundEvent.occurredAt + 24 hodin`.
+    - **Postback payload:** `v1:<runId>:<stepOrder>:<attempt>` — ověřeno vůči DB (`contactId`, `status`, `stepOrder`, `attempt`, `waitingUntil`); dvojklik končí jako `STALE_INPUT`.
+    - **`FOLLOW_GATE` pokusy:** max. **5 tapů** bez sledování (`0..3` pošle re-prompt, 5. ukončí běh). Výpadek Meta API (`UNKNOWN`) pokus **nespálí**.
+    - **`COLLECT_EMAIL` pokusy:** `1..3` (výchozí **`2`**). Po vyčerpání se běh ukončí a zpráva propadne do běžného DM matchingu (`fallthroughToMatch`).
+  </Tab>
+  <Tab title="Routing e-mailu">
+    - Aktivní čekání na `EMAIL_TEXT` se kontroluje **před** běžným `DIRECT_MESSAGE` matchingem (nikdy ale nezachytí `STORY_REPLY`).
+    - Na 1 IG kontakt existuje **max. 1** aktivní čekání na e-mail (DB unikátní index) — nový běh starší zruší jako `SUPERSEDED`.
+    - Cancel slova (`stop`, `zrusit`, `storno`, `konec`, `cancel`, `ne`, `nechci`) čistě přepnou běh do `CANCELLED`.
+  </Tab>
+</Tabs>
+
+## 4. Způsobilost nabídky pro `COLLECT_EMAIL`
+
+Bezplatná nabídka musí při uložení i vyřízení splňovat **všech 5 podmínek**:
+
+1. Patří obchodu, je `ACTIVE`, má `OfferCheckoutSettings` a obchod splňuje `canSell(store)`.
+2. Výchozí živá varianta (`sortOrder ASC, id ASC`) je **`ONE_TIME`** s efektivní cenou **`0`** ve výchozí měně.
+3. Nemá žádnou aktivní **povinnou** custom checkout otázku (`OfferQuestion.required = true`).
+4. Neobsahuje base capability **`MEETING_BOOKING`** ani **`WEBINAR_REGISTRATION`** (obě vyžadují výběr termínu).
+5. Pokud má `conversionGoal = 'LEAD'`, nesmí mít bumpy, urgency ani vazby na slevové kódy.
+
+## 5. Rate limity a životní cyklus
+
+<Tabs>
+  <Tab title="Hodinové buckety">
+    Per `InstagramAccount` (`InstagramRateLimitBucket`):
+
+    | Bucket | Limit / hod | Použití |
+    | --- | --- | --- |
+    | `PRIVATE_REPLY` | **`750 / hod`** | 1. DM na komentář |
+    | `IGSID_DM` | **`200 / hod`** | Story/DM, kroky `2..N`, re-prompty |
+    | `PUBLIC_REPLY` | **`200 / hod`** | Veřejné odpovědi na komentáře |
+
+    Pro `STORY_REPLY` a `DIRECT_MESSAGE` navíc platí **24h anti-spam cooldown** na `(automationId, contactId)`.
+  </Tab>
+  <Tab title="Pauza, smazání, odpojení">
+    - **Pauza (`PAUSED`):** zastaví nové spouštění, ale rozběhlé `WAITING_INPUT` běhy nechá přirozeně doběhnout.
+    - **Smazání automatizace:** zruší běžící běhy (`AUTOMATION_DELETED`) a expiruje jejich `QUEUED` zprávy.
+    - **Odpojení / Meta Deauthorize:** smaže šifrovaný token, zvedne `connectionGeneration`, pozastaví `ACTIVE` automatizace, zruší běžící běhy (`ACCOUNT_DISCONNECTED`) a expiruje `QUEUED` zprávy.
+  </Tab>
+</Tabs>
+
+## 6. GDPR, soukromí a oprávnění
+
+- **Retence webhooků:** PII `InstagramWebhookPayload` se maže po **7 dnech**, dedupe `InstagramWebhookEvent` po **30 dnech** (hodinový cron).
+- **Minimalizace e-mailů:** `InstagramAutoDmEmailCapture.email` je uložený jen ve stavu `PENDING` — při `COMPLETED` i `FAILED` se nuluje (`CHECK` constraint). Důkaz GDPR souhlasu žije na Checkout objednávce.
+- **Bezpečné propojení Publikům:** `InstagramContactCustomer` se zapisuje **jen z `DM_EMAIL_CAPTURE`** (nikdy z `/r/dm` atribuce, aby přeposlaný odkaz nespojil dva různé lidi).
+- **Žádné cachování follow stavu:** na `InstagramContact` se drží jen `lastInboundAt`; sledování se vždy ověřuje živě.
+- **Žádné cookies na redirectu:** `GET /r/dm/:token` neposílá `Set-Cookie`; cookie `flixy_autodm_ref_<storeId>` (7 dní) se zapíše až na storefrontu při `marketingAllowed === true`.
+- **Feature flag:** `instagram-autodm` (scope `STORE`) chrání jen creator UI (`/user/autodm*`), **nikdy** `/r/dm/:token` ani Meta webhooky.

@@ -27,6 +27,8 @@ Tento portál je navržený tak, aby každý vývojář (nebo AI agent) do **5 m
 
 ## Domény & Provoz
 
+### Emailing V1
+
 <CardGroup cols={2}>
   <Card title="Emailing V1 — Přehled & Architektura" icon="mail" href="/domains/emailing/overview">
     Nativní marketingový emailing (ADR-070): 3 vrstvy, 6 fasád, 36 tabulek a dedikovaný AWS SES účet.
@@ -42,6 +44,23 @@ Tento portál je navržený tak, aby každý vývojář (nebo AI agent) do **5 m
   </Card>
 </CardGroup>
 
+### Instagram AutoDM
+
+<CardGroup cols={2}>
+  <Card title="Instagram AutoDM — Přehled & Datový model" icon="zap" href="/domains/autodm/overview">
+    Meta Graph API v22.0 (ADR-067): 19 tabulek, lineární V2 toky, single-writer Checkout bridge a mapa kódu.
+  </Card>
+  <Card title="Instagram AutoDM — Klíčové toky" icon="git-branch" href="/domains/autodm/flows">
+    OAuth připojení, 3fázový drain, crash recovery (at-most-once), COLLECT_EMAIL bridge a /r/dm GDPR atribuce.
+  </Card>
+  <Card title="Instagram AutoDM — Business pravidla" icon="scale" href="/domains/autodm/business-rules">
+    CZ/SK matching, 4-tier priority, NEXT_POST, gramatika kroků, způsobilost free nabídek a rate limity.
+  </Card>
+  <Card title="Instagram AutoDM — Deployment & Lokální vývoj" icon="rocket" href="/domains/autodm/deployment">
+    Meta App setup, 5 BullMQ front, 3 crony, HTTPS tunel pro lokální vývoj a scoped testy.
+  </Card>
+</CardGroup>
+
 <Tip>
-  Hledáš rychlý zásah při produkčním problému? Přejdi rovnou na záložku **Ops & Runbooky** nebo na [Emailing — Incident Runbook](/runbooks/emailing-incidents).
+  Hledáš rychlý zásah při produkčním problému? Přejdi rovnou na záložku **Ops & Runbooky**, na [Emailing — Incident Runbook](/runbooks/emailing-incidents) nebo na [AutoDM — Incident Runbook](/runbooks/autodm-incidents).
 </Tip>
