@@ -36,7 +36,7 @@ description: "Krok za krokem zero-downtime nasazení Emailingu V1 na produkci, 1
 
     Spusť z kořene monorepa v autocommit režimu s TLS (**nikdy** `--single-transaction`):
     ```bash
-    psql "$PROD_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/flixy-drizzle/drizzle/main/predeploy/0056-indexes.sql
+    psql "$PROD_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/flixy-drizzle/drizzle/main/predeploy/0059-indexes.sql
     ```
 
     Ověř **0 neplatných indexů**:
@@ -70,7 +70,7 @@ description: "Krok za krokem zero-downtime nasazení Emailingu V1 na produkci, 1
 
   <Step title="Fáze 3 — Merge do main a Render Pre-Deploy">
     1. Mergni `feat/emailing` do `main` po zeleném CI.
-    2. Render Pre-Deploy spustí `/migrate.sh` → `emailing-preflight.mjs` (`ready`, `lock_timeout=5s`) → Drizzle migrace `0055` a `0056`.
+    2. Render Pre-Deploy spustí `/migrate.sh` → `emailing-preflight.mjs` (`ready`, `lock_timeout=5s`) → Drizzle migrace `0058` a `0059`.
     3. Nastartují nové instance `web` a `workers-processor` (všech 9 Emailing worker modulů je fail-fast — chyba při startu ponechá běžet předchozí zdravou verzi).
   </Step>
 
