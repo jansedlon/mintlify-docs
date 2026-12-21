@@ -53,8 +53,8 @@ Použij při reputačním incidentu, nechtěné rozesílce nebo problému s mark
     3. Po obnovení provozu lze zprávy z `flixy-prod-marketing-ses-events-dlq` přehrát zpět (ingest je plně idempotentní díky `EmailingProcessedEvent`).
   </Accordion>
 
-  <Accordion title="Pre-deploy migrace 0056 spadla nebo preflight blokuje deploy">
-    - **Chyba `missing / invalid index`:** spusť znovu [predeploy 0056-indexes.sql](/domains/emailing/deployment) po kontrole neplatných indexů (`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`). Neplatný index nejprve smaž přes `DROP INDEX CONCURRENTLY`.
+  <Accordion title="Pre-deploy migrace 0059 spadla nebo preflight blokuje deploy">
+    - **Chyba `missing / invalid index`:** spusť znovu [predeploy 0059-indexes.sql](/domains/emailing/deployment) po kontrole neplatných indexů (`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`). Neplatný index nejprve smaž přes `DROP INDEX CONCURRENTLY`.
     - **Chyba `lock_timeout` (5s):** živá dlouhá transakce blokovala DDL zámek. Zkontroluj `pg_stat_activity` a deploy jednoduše opakuj.
     - **Chyba `DATABASE_URL options`:** odstraň query parametr `?options=` z `DATABASE_URL`.
     - **Nikdy** ručně neupravuj tabulku `drizzle.__drizzle_migrations`.
@@ -75,7 +75,7 @@ Použij při reputačním incidentu, nechtěné rozesílce nebo problému s mark
 
 ## 3. Bezpečný rollback aplikace
 
-- Migrace `0055` a `0056` i 7 pre-deploy indexů jsou **100 % aditivní a zpětně kompatibilní**.
+- Migrace `0058` a `0059` i 7 pre-deploy indexů jsou **100 % aditivní a zpětně kompatibilní**.
 - Při rollbacku kódu na předchozí release na Renderu **ponech databázové schéma i indexy na místě**.
 - Před rollbackem v případě problému s rozesílkou nastav `EMAILING_SENDING_ENABLED=false` a ponech HMAC klíče beze změny.
 
