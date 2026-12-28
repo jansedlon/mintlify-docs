@@ -28,6 +28,8 @@ AutoDM nemá samostatný boolean kill-switch env var. Zvol zásah podle rozsahu:
 
 ## 2. Diagnostika podle příznaku
 
+Pro rychlý přehled bez SQL otevři admin záložku `/admin/organizations/:organizationId/autodm` (přístup má `ADMIN` i `SUBADMIN`). Organizaci najdeš v seznamu i podle Instagram handle.
+
 <AccordionGroup>
   <Accordion title="Účet spadl do stavu RECONNECT_REQUIRED">
     **Příčina:** Meta vrátila chybu tokenu/oprávnění (např. kód `190` — revokovaný token, změna hesla, odebraný přístup v Business Manageru).
@@ -73,6 +75,8 @@ AutoDM nemá samostatný boolean kill-switch env var. Zvol zásah podle rozsahu:
     ```
 
     - **Zaseknuté `PENDING` (`> 60 s`):** ověř v logách `apps/web` hlášku `Instagram AutoDM lead action worker started` a dostupnost Redisu. Minutový sweep je sám re-enqueuuje až do 23h timeoutu (`ACTION_TIMEOUT`).
+    - **Správný Redis:** `apps/web` i `workers-processor` musí pro AutoDM fronty číst stejný `QUEUE_REDIS_URL` (fallback na `REDIS_URL` jen když není nastavený). Když ukazují na různé instance, job `InstagramAutoDmExecuteLeadAction` visí ve stavu `waiting` bez jediného failed jobu a capture zůstane `PENDING`.
+    - **Sentry signál:** sweep jednou dávkově nahlásí chybu `AutoDM email capture pending for five minutes without a Checkout outcome` (`stalledCaptures`, `queue: InstagramAutoDmExecuteLeadAction`) pro captures s `attempts = 0`, jejichž recovery claim překročí 5 minut od `createdAt`. Načasování je best effort, při backlogu může alert přijít později.
     - **`OFFER_UNAVAILABLE`:** ověř, že nabídka je `ACTIVE`, `ONE_TIME`, efektivně za `0`, bez povinných `OfferQuestion` a bez `MEETING_BOOKING`/`WEBINAR_REGISTRATION`.
   </Accordion>
 

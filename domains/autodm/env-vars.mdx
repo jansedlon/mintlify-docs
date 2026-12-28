@@ -59,7 +59,8 @@ description: "Reference všech proměnných prostředí a feature flagu pro Inst
       Základ URL vrácený Meta Data Deletion callbackem (`${LANDING_PAGE_URL}/gdpr?instagram_deletion=<confirmationCode>`).
     </ParamField>
     <ParamField path="QUEUE_REDIS_URL / REDIS_URL" type="url" required>
-      Redis pro všech 5 BullMQ front, periodické crony a single-use OAuth `state` klíče (`TTL 15 min`, atomický `GETDEL`).
+      Redis pro všech 7 BullMQ front, periodické crony a single-use OAuth `state` klíče (`TTL 15 min`, atomický `GETDEL`).
+      `QUEUE_REDIS_URL` používá i lead-action worker v `apps/web` a admin queue handles; na `REDIS_URL` se padá jen když `QUEUE_REDIS_URL` není nastavený.
     </ParamField>
     <ParamField path="DATABASE_URL" type="url" required>
       Hlavní PostgreSQL databáze s 19 `Instagram*` tabulkami a sdílenou `OrderAttribution` / `FunnelSessionAttribution`.
