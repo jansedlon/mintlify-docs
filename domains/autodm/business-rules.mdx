@@ -99,6 +99,14 @@ Bezplatná nabídka musí při uložení i vyřízení splňovat **všech 5 podm
 
     Pro `STORY_REPLY` a `DIRECT_MESSAGE` navíc platí **24h anti-spam cooldown** na `(automationId, contactId)`.
   </Tab>
+  <Tab title="Měsíční kvóta plánu">
+    Plán obchodu určuje povolené spouštěče, kroky, limity a měsíční kvótu zpráv (`autodm-monthly-messages`).
+
+    - **Co se počítá:** jen úspěšně odeslané (`SENT`) privátní kroky `SEND_DM` a `SEND_POSTBACK_GATE` (`AUTO_DM_COUNTED_STEPS`), 1 jednotka za zprávu per obchod a UTC kalendářní měsíc. Veřejné odpovědi, follow a e-mail prompty (včetně opakování) se nepočítají.
+    - **Kontrola před odesláním:** každá zpráva se ověřuje zvlášť pod zámkem účtu a jednotka se rezervuje přes send attempt. Nevyřešené pokusy drží kapacitu, ale nezvyšují potvrzené využití.
+    - **Plná kvóta:** při hard capu (`METERED_CAP`) se zpráva zastaví i uprostřed běhu (`FAILED`, `lastErrorCode = 'PLAN_QUOTA'`). `METERED_OVERAGE` dovolí odesílat dál a využití nad rámec jen vykazuje.
+    - **Porušení plánu:** zpráva s funkcí, kterou plán nepovoluje, končí `FAILED` s `lastErrorCode = 'PLAN_RESTRICTED'`. Dočasně obsazená rezervace (`PLAN_PENDING`) vrací zprávu do `QUEUED` a zkusí ji znovu za 5 s.
+  </Tab>
   <Tab title="Pauza, smazání, odpojení">
     - **Pauza (`PAUSED`):** zastaví nové spouštění, ale rozběhlé `WAITING_INPUT` běhy nechá přirozeně doběhnout.
     - **Smazání automatizace:** zruší běžící běhy (`AUTOMATION_DELETED`) a expiruje jejich `QUEUED` zprávy.
@@ -113,4 +121,4 @@ Bezplatná nabídka musí při uložení i vyřízení splňovat **všech 5 podm
 - **Bezpečné propojení Publikům:** `InstagramContactCustomer` se zapisuje **jen z `DM_EMAIL_CAPTURE`** (nikdy z `/r/dm` atribuce, aby přeposlaný odkaz nespojil dva různé lidi).
 - **Žádné cachování follow stavu:** na `InstagramContact` se drží jen `lastInboundAt`; sledování se vždy ověřuje živě.
 - **Žádné cookies na redirectu:** `GET /r/dm/:token` neposílá `Set-Cookie`; cookie `flixy_autodm_ref_<storeId>` (7 dní) se zapíše až na storefrontu při `marketingAllowed === true`.
-- **Feature flag:** `instagram-autodm` (scope `STORE`) chrání jen creator UI (`/user/autodm*`), **nikdy** `/r/dm/:token` ani Meta webhooky.
+- **Feature flag:** `instagram-autodm` (scope `STORE`) chrání jen creator navigaci a stránky (`/user/autodm*`), **nikdy** `/r/dm/:token` ani Meta webhooky. Připojení účtu, editace, testování a profily v Publiku navíc vyžadují přístup v plánu. Odesílání kontroluje plán a kvótu samostatně, i když je flag vypnutý.

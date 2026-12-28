@@ -21,7 +21,8 @@ description: "Architektura Instagram AutoDM (ADR-067): vrstvy, datový model, kl
   <Tab title="Co řeší jinde / mimo rozsah">
     - **Vyřízení nabídky & zákazník (`COLLECT_EMAIL`):** AutoDM **nikdy** nezapisuje přímo do `StoreCustomer`, `Order` ani `FulfilmentLedgerEntry` — vše odbavuje Checkout kernel (`startPurchase`).
     - **Samostatný mailing sync bez nabídky:** záměrně neexistuje; Ecomail, MailerLite i SmartEmailing se spouštějí přes bezplatnou Flixy nabídku v Checkoutu.
-    - **Billing metering & multi-account (`1:M`):** DB schéma `1:M` podporuje, ale v produktu platí 1 aktivní IG účet na obchod a přístup řídí feature flag `instagram-autodm`.
+    - **Multi-account (`1:M`):** DB schéma `1:M` podporuje, ale v produktu platí 1 připojený IG účet na obchod, i když plán povoluje víc.
+    - **Smlouvy a fakturace plánu:** efektivní podmínky plánu čte AutoDM přes `PlatformBillingContracts`; AutoDM jen rozhoduje, co plán dovolí, a hlásí potvrzené zprávy do meteringu.
     - **Ostatní Meta kanály:** IG Live, IG Ads a Facebook Pages nejsou podporované.
   </Tab>
 </Tabs>

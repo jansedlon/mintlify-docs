@@ -68,7 +68,9 @@ description: "Reference všech proměnných prostředí a feature flagu pro Inst
   <Tab title="Feature flag (rollout)">
     <ParamField path="instagram-autodm" type="feature-flag (scope: STORE)" default="false">
       Spravuje se v `/admin/feature-flags` (výchozí **OFF**, fail-closed).
-      - Zapíná creator UI (`/user/autodm*`) a kontextové zkratky z nabídek.
+      - Zapíná creator UI (`/user/autodm*`) a kontextové zkratky z nabídek. Bez flagu vrací creator routy `404`.
+      - Flag sám nestačí: připojení účtu, editace, testování a profily v Publiku vyžadují i přístup v plánu. Obchod v rolloutu bez plánu vidí uložené automatizace a historii jen pro čtení a může účet odpojit.
+      - Vypnutí flagu nezastaví aktivní automatizace. Odesílání dál vynucuje plán a měsíční kvótu.
       - **Nikdy neblokuje** `/r/dm/:token` redirecty ani Meta webhooky, takže dříve odeslané odkazy i rozběhlé konverzace fungují dál.
     </ParamField>
   </Tab>
